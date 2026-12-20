@@ -1,0 +1,959 @@
+package io.github.maps.impl.csr;
+
+import io.github.maps.impl.art.StringArenaArtMap;
+import io.github.maps.impl.hope.HopeEncoder;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.BiConsumer;
+
+/**
+ * 1-level immutable, key-absorbing {@code Map<String, V>} combining sorted flat CSR byte storage
+ * with an exact-sized 87.5%-load 8-way SWAR Swiss index (zero power-of-2 sawtooth via Lemire
+ * {@code fastRange32} + linear group probing).
+ *
+ * <p>Supports zero-sort, zero-{@code String}-allocation freezing directly from a mutable
+ * {@link StringArenaArtMap} via {@link #fromStringArenaArt(StringArenaArtMap, Mode)} as well as
+ * standalone construction via {@link #fromArrays(String[], Object[], Mode)}, across four storage
+ * modes:
+ * <ul>
+ *   <li>{@link Mode#PACKED_RAW}: flat sorted raw {@code byte[] dataArena} + {@code int[] dataOff}
+ *       + {@code Object[] values} + Swiss index (only <b>6 heap objects</b>).</li>
+ *   <li>{@link Mode#HOPE_ALM}: HOPE ALM order-preserving compressed {@code byte[] dataArena}
+ *       (seeded from ART {@code Node1} chains when frozen from {@code StringArenaArtMap}) + raw-hash
+ *       Swiss index (misses exit without HOPE encoding; hits verify via streaming register matching).</li>
+ *   <li>{@link Mode#BLOCK_PREFIX_RAW}: 16-entry sorted blocks storing each block's exact LCP once
+ *       in {@code blockPrefArena} + raw entry suffixes in {@code dataArena} (only <b>8 heap
+ *       objects</b>; zero encoding on hits or misses).</li>
+ *   <li>{@link Mode#BLOCK_PREFIX_SC}: 16-entry sorted blocks storing each block's exact LCP once
+ *       in {@code blockPrefArena} + exact suffix-histogram Hu-Tucker {@code SINGLE_CHAR} encoded
+ *       suffixes in {@code dataArena} (combining block prefix deduplication with entropy-coded
+ *       suffixes and O(1) Swiss misses).</li>
+ * </ul>
+ */
+public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
+
+    public enum Mode {
+        PACKED_RAW,
+        HOPE_ALM,
+        BLOCK_PREFIX_RAW,
+        BLOCK_PREFIX_SC
+    }
+
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
+    private static final byte CTRL_EMPTY = (byte) 0x80;
+    private static final long REPEAT_01 = 0x0101_0101_0101_0101L;
+    private static final long REPEAT_80 = 0x8080_8080_8080_8080L;
+
+    private static final int BLOCK_SHIFT = 4; // 16 entries per prefix block
+    private static final int BLOCK_SIZE = 1 << BLOCK_SHIFT;
+
+    private final Mode mode;
+    private final boolean allFastAscii;
+    private final int size;
+    private final int numGroups;
+
+    // Exact-sized 87.5%-load 8-way SWAR Swiss index (no power-of-2 doubling sawtooth!)
+    private final byte[] ctrl;
+    private final int[] idx;
+
+    // Sorted CSR storage
+    private final Object[] values;
+    private final byte[] dataArena;
+    private final int[] dataOff;
+
+    // Optional 16-entry block prefix storage (BLOCK_PREFIX_RAW & BLOCK_PREFIX_SC)
+    private final byte[] blockPrefArena;
+    private final int[] blockPrefOff;
+
+    // Optional HOPE encoder (HOPE_ALM & BLOCK_PREFIX_SC)
+    private final HopeEncoder encoder;
+
+    private SwissCsrStringMap(Mode mode, boolean allFastAscii, int size, int numGroups,
+                              byte[] ctrl, int[] idx, Object[] values,
+                              byte[] dataArena, int[] dataOff,
+                              byte[] blockPrefArena, int[] blockPrefOff,
+                              HopeEncoder encoder) {
+        this.mode = mode;
+        this.allFastAscii = allFastAscii;
+        this.size = size;
+        this.numGroups = numGroups;
+        this.ctrl = ctrl;
+        this.idx = idx;
+        this.values = values;
+        this.dataArena = dataArena;
+        this.dataOff = dataOff;
+        this.blockPrefArena = blockPrefArena;
+        this.blockPrefOff = blockPrefOff;
+        this.encoder = encoder;
+    }
+
+    public Mode mode() {
+        return mode;
+    }
+
+    public HopeEncoder encoder() {
+        return encoder;
+    }
+
+    /* ===================== Construction: Freeze from StringArenaArtMap ===================== */
+
+    /**
+     * Freezes an existing mutable {@link StringArenaArtMap} into an immutable 1-level
+     * {@code SwissCsrStringMap} with <b>zero sorting</b> and <b>zero {@code String} allocations</b>.
+     * In {@link Mode#HOPE_ALM}, uses {@code Node1}-seeded HOPE training directly from the ART.
+     */
+    public static <V> SwissCsrStringMap<V> fromStringArenaArt(StringArenaArtMap<V> art, Mode mode) {
+        Objects.requireNonNull(art, "art");
+        Objects.requireNonNull(mode, "mode");
+        int n = art.size();
+        if (n == 0) {
+            return empty(mode);
+        }
+        boolean fastAscii = art.isAllFastAscii();
+        return switch (mode) {
+            case PACKED_RAW -> freezePackedRaw(art, n, fastAscii);
+            case HOPE_ALM -> freezeHopeAlm(art, n, fastAscii);
+            case BLOCK_PREFIX_RAW -> freezeBlockPrefix(art, n, fastAscii, false);
+            case BLOCK_PREFIX_SC -> freezeBlockPrefix(art, n, fastAscii, true);
+        };
+    }
+
+    private static <V> SwissCsrStringMap<V> empty(Mode mode) {
+        return new SwissCsrStringMap<>(mode, true, 0, 0, null, null, null, null, null, null, null, null);
+    }
+
+    private static <V> SwissCsrStringMap<V> freezePackedRaw(StringArenaArtMap<V> art, int n, boolean fastAscii) {
+        int numGroups = computeNumGroups(n);
+        byte[] ctrl = allocCtrl(numGroups);
+        int[] idx = new int[numGroups << 3];
+        Object[] values = new Object[n];
+        int[] dataOff = new int[n + 1];
+        ByteArenaBuilder data = new ByteArenaBuilder(Math.max(256, n * 16));
+        int[] cursor = {0};
+
+        art.forEachRawBytes((raw, rawLen, val) -> {
+            int entryIdx = cursor[0]++;
+            values[entryIdx] = val;
+            dataOff[entryIdx] = data.pos;
+            data.append(raw, 0, rawLen);
+            insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, rawLen), entryIdx);
+        });
+        dataOff[n] = data.pos;
+        return new SwissCsrStringMap<>(Mode.PACKED_RAW, fastAscii, n, numGroups,
+                ctrl, idx, values, data.toExactArray(), dataOff, null, null, null);
+    }
+
+    private static <V> SwissCsrStringMap<V> freezeHopeAlm(StringArenaArtMap<V> art, int n, boolean fastAscii) {
+        HopeEncoder enc = art.trainHopeEncoder(HopeEncoder.Mode.ALM);
+        int numGroups = computeNumGroups(n);
+        byte[] ctrl = allocCtrl(numGroups);
+        int[] idx = new int[numGroups << 3];
+        Object[] values = new Object[n];
+        int[] dataOff = new int[n + 1];
+        ByteArenaBuilder data = new ByteArenaBuilder(Math.max(256, n * 16));
+        byte[][] tmpRef = {new byte[512]};
+        int[] cursor = {0};
+
+        art.forEachRawBytes((raw, rawLen, val) -> {
+            int entryIdx = cursor[0]++;
+            values[entryIdx] = val;
+            dataOff[entryIdx] = data.pos;
+            byte[] tmp = tmpRef[0];
+            int needed = rawLen * 4 + 32;
+            if (needed > tmp.length) {
+                tmp = new byte[needed];
+                tmpRef[0] = tmp;
+            }
+            int encLen = enc.encodeBytes(raw, 0, rawLen, tmp);
+            if (encLen < 0) {
+                throw new IllegalStateException("ART key rejected by Node1-trained ALM encoder");
+            }
+            data.append(tmp, 0, encLen);
+            insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, rawLen), entryIdx);
+        });
+        dataOff[n] = data.pos;
+        return new SwissCsrStringMap<>(Mode.HOPE_ALM, fastAscii, n, numGroups,
+                ctrl, idx, values, data.toExactArray(), dataOff, null, null, enc);
+    }
+
+    private static <V> SwissCsrStringMap<V> freezeBlockPrefix(StringArenaArtMap<V> art, int n,
+                                                              boolean fastAscii, boolean encodeSuffixSc) {
+        int numGroups = computeNumGroups(n);
+        byte[] ctrl = allocCtrl(numGroups);
+        int[] idx = new int[numGroups << 3];
+        Object[] values = new Object[n];
+
+        int numBlocks = (n + BLOCK_SIZE - 1) >>> BLOCK_SHIFT;
+        int[] blockPrefOff = new int[numBlocks + 1];
+        ByteArenaBuilder prefArena = new ByteArenaBuilder(Math.max(64, numBlocks * 16));
+        int[] rawSufOff = new int[n + 1];
+        ByteArenaBuilder rawSufArena = new ByteArenaBuilder(Math.max(256, n * 12));
+
+        // 16-entry reusable block staging buffer
+        byte[][] blkKeys = new byte[BLOCK_SIZE][];
+        int[] blkLens = new int[BLOCK_SIZE];
+        int[] blkState = {0, 0, 0}; // [entryCursor, blockCursor, inBlockCount]
+
+        art.forEachRawBytes((raw, rawLen, val) -> {
+            int entryIdx = blkState[0]++;
+            values[entryIdx] = val;
+            insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, rawLen), entryIdx);
+
+            int slot = blkState[2]++;
+            byte[] buf = blkKeys[slot];
+            if (buf == null || buf.length < rawLen) {
+                buf = new byte[Math.max(64, rawLen)];
+                blkKeys[slot] = buf;
+            }
+            if (rawLen > 0) {
+                System.arraycopy(raw, 0, buf, 0, rawLen);
+            }
+            blkLens[slot] = rawLen;
+            if (blkState[2] == BLOCK_SIZE) {
+                flushBlock(blkKeys, blkLens, BLOCK_SIZE, blkState[1]++, entryIdx - BLOCK_SIZE + 1,
+                        prefArena, blockPrefOff, rawSufArena, rawSufOff);
+                blkState[2] = 0;
+            }
+        });
+        if (blkState[2] > 0) {
+            flushBlock(blkKeys, blkLens, blkState[2], blkState[1]++, n - blkState[2],
+                    prefArena, blockPrefOff, rawSufArena, rawSufOff);
+        }
+        blockPrefOff[numBlocks] = prefArena.pos;
+        rawSufOff[n] = rawSufArena.pos;
+
+        byte[] prefExact = prefArena.toExactArray();
+        if (!encodeSuffixSc) {
+            return new SwissCsrStringMap<>(Mode.BLOCK_PREFIX_RAW, fastAscii, n, numGroups,
+                    ctrl, idx, values, rawSufArena.toExactArray(), rawSufOff,
+                    prefExact, blockPrefOff, null);
+        }
+
+        return encodeBlockSuffixesSingleChar(n, fastAscii, numGroups, ctrl, idx, values,
+                prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+    }
+
+    private static void flushBlock(byte[][] blkKeys, int[] blkLens, int count, int blockIdx, int firstEntryIdx,
+                                   ByteArenaBuilder prefArena, int[] blockPrefOff,
+                                   ByteArenaBuilder sufArena, int[] sufOff) {
+        byte[] first = blkKeys[0];
+        int firstLen = blkLens[0];
+        int lcp;
+        if (count == 1) {
+            lcp = 0;
+        } else {
+            byte[] last = blkKeys[count - 1];
+            int minLen = Math.min(firstLen, blkLens[count - 1]);
+            int k = 0;
+            while (k < minLen && first[k] == last[k]) {
+                k++;
+            }
+            lcp = k;
+        }
+        blockPrefOff[blockIdx] = prefArena.pos;
+        if (lcp > 0) {
+            prefArena.append(first, 0, lcp);
+        }
+        for (int i = 0; i < count; i++) {
+            sufOff[firstEntryIdx + i] = sufArena.pos;
+            int rem = blkLens[i] - lcp;
+            if (rem > 0) {
+                sufArena.append(blkKeys[i], lcp, rem);
+            }
+        }
+    }
+
+    private static <V> SwissCsrStringMap<V> encodeBlockSuffixesSingleChar(
+            int n, boolean fastAscii, int numGroups, byte[] ctrl, int[] idx, Object[] values,
+            byte[] prefExact, int[] blockPrefOff, byte[] rawSufBuf, int rawSufLen, int[] rawSufOff) {
+        // Exact suffix byte frequency histogram (shared block prefix bytes excluded so suffix codes are optimal!)
+        long[] sufFreq = new long[256];
+        sufFreq[0] = Math.max(1L, n);
+        for (int i = 0; i < rawSufLen; i++) {
+            sufFreq[rawSufBuf[i] & 0xFF]++;
+        }
+        HopeEncoder scEnc = HopeEncoder.trainSingleCharFromHistogram(sufFreq, fastAscii);
+
+        int[] encOff = new int[n + 1];
+        ByteArenaBuilder encArena = new ByteArenaBuilder(Math.max(128, (rawSufLen * 3) >>> 2));
+        byte[] tmp = new byte[256];
+        for (int i = 0; i < n; i++) {
+            int sOff = rawSufOff[i];
+            int sLen = rawSufOff[i + 1] - sOff;
+            int needed = sLen * 4 + 16;
+            if (needed > tmp.length) {
+                tmp = new byte[needed];
+            }
+            int eLen = scEnc.encodeBytes(rawSufBuf, sOff, sLen, tmp);
+            if (eLen < 0) {
+                throw new IllegalStateException("Suffix rejected by exact-histogram SINGLE_CHAR encoder");
+            }
+            encOff[i] = encArena.pos;
+            encArena.append(tmp, 0, eLen);
+        }
+        encOff[n] = encArena.pos;
+        return new SwissCsrStringMap<>(Mode.BLOCK_PREFIX_SC, fastAscii, n, numGroups,
+                ctrl, idx, values, encArena.toExactArray(), encOff,
+                prefExact, blockPrefOff, scEnc);
+    }
+
+    /* ===================== Construction: Standalone fromArrays ===================== */
+
+    /**
+     * Builds an immutable 1-level {@code SwissCsrStringMap} directly from unsorted key/value arrays
+     * (handling duplicate keys with last-write-wins semantics).
+     */
+    public static <V> SwissCsrStringMap<V> fromArrays(String[] keys, V[] values, Mode mode) {
+        Objects.requireNonNull(keys, "keys");
+        Objects.requireNonNull(values, "values");
+        Objects.requireNonNull(mode, "mode");
+        if (keys.length != values.length) {
+            throw new IllegalArgumentException("keys and values length mismatch");
+        }
+        int rawN = keys.length;
+        if (rawN == 0) {
+            return empty(mode);
+        }
+        boolean fastAscii = true;
+        for (int i = 0; i < rawN; i++) {
+            String k = Objects.requireNonNull(keys[i], "SwissCsrStringMap does not support null keys");
+            if (fastAscii && !HopeEncoder.isFastAsciiString(k)) {
+                fastAscii = false;
+            }
+        }
+
+        // Canonicalize & sort indices by unsigned canonical byte order (stable for last-write-wins dedup)
+        byte[][] canon = new byte[rawN][];
+        int[] order = new int[rawN];
+        for (int i = 0; i < rawN; i++) {
+            order[i] = i;
+            String s = keys[i];
+            if (fastAscii) {
+                int sl = s.length();
+                byte[] b = new byte[sl];
+                for (int j = 0; j < sl; j++) {
+                    b[j] = (byte) s.charAt(j);
+                }
+                canon[i] = b;
+            } else {
+                canon[i] = HopeEncoder.encodeCanonicalUtf8(s);
+            }
+        }
+        int[] scratch = new int[rawN];
+        mergeSort(order, scratch, 0, rawN, canon);
+
+        // Deduplicate (last-write-wins: since merge sort is stable, highest original index wins)
+        int n = 0;
+        for (int i = 0; i < rawN; i++) {
+            int oi = order[i];
+            if (n > 0 && Arrays.equals(canon[order[n - 1]], canon[oi])) {
+                order[n - 1] = oi;
+            } else {
+                order[n++] = oi;
+            }
+        }
+
+        int numGroups = computeNumGroups(n);
+        byte[] ctrl = allocCtrl(numGroups);
+        int[] idx = new int[numGroups << 3];
+        Object[] outVals = new Object[n];
+
+        if (mode == Mode.PACKED_RAW) {
+            int[] dataOff = new int[n + 1];
+            ByteArenaBuilder data = new ByteArenaBuilder(Math.max(256, n * 16));
+            for (int i = 0; i < n; i++) {
+                int oi = order[i];
+                byte[] raw = canon[oi];
+                outVals[i] = values[oi];
+                dataOff[i] = data.pos;
+                data.append(raw, 0, raw.length);
+                insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, raw.length), i);
+            }
+            dataOff[n] = data.pos;
+            return new SwissCsrStringMap<>(Mode.PACKED_RAW, fastAscii, n, numGroups,
+                    ctrl, idx, outVals, data.toExactArray(), dataOff, null, null, null);
+        }
+
+        if (mode == Mode.HOPE_ALM) {
+            String[] uniqueKeys = new String[n];
+            for (int i = 0; i < n; i++) {
+                uniqueKeys[i] = keys[order[i]];
+            }
+            HopeEncoder enc = HopeEncoder.train(uniqueKeys, n, HopeEncoder.Mode.ALM);
+            int[] dataOff = new int[n + 1];
+            ByteArenaBuilder data = new ByteArenaBuilder(Math.max(256, n * 16));
+            byte[] tmp = new byte[512];
+            for (int i = 0; i < n; i++) {
+                int oi = order[i];
+                byte[] raw = canon[oi];
+                outVals[i] = values[oi];
+                dataOff[i] = data.pos;
+                int needed = raw.length * 4 + 32;
+                if (needed > tmp.length) {
+                    tmp = new byte[needed];
+                }
+                int encLen = enc.encodeBytes(raw, 0, raw.length, tmp);
+                if (encLen < 0) {
+                    throw new IllegalStateException("Key rejected by ALM encoder");
+                }
+                data.append(tmp, 0, encLen);
+                insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, raw.length), i);
+            }
+            dataOff[n] = data.pos;
+            return new SwissCsrStringMap<>(Mode.HOPE_ALM, fastAscii, n, numGroups,
+                    ctrl, idx, outVals, data.toExactArray(), dataOff, null, null, enc);
+        }
+
+        // BLOCK_PREFIX_RAW or BLOCK_PREFIX_SC
+        int numBlocks = (n + BLOCK_SIZE - 1) >>> BLOCK_SHIFT;
+        int[] blockPrefOff = new int[numBlocks + 1];
+        ByteArenaBuilder prefArena = new ByteArenaBuilder(Math.max(64, numBlocks * 16));
+        int[] rawSufOff = new int[n + 1];
+        ByteArenaBuilder rawSufArena = new ByteArenaBuilder(Math.max(256, n * 12));
+
+        for (int b = 0; b < numBlocks; b++) {
+            int start = b << BLOCK_SHIFT;
+            int end = Math.min(n, start + BLOCK_SIZE);
+            byte[] first = canon[order[start]];
+            int lcp;
+            if (end - start == 1) {
+                lcp = 0;
+            } else {
+                byte[] last = canon[order[end - 1]];
+                int minLen = Math.min(first.length, last.length);
+                int k = 0;
+                while (k < minLen && first[k] == last[k]) {
+                    k++;
+                }
+                lcp = k;
+            }
+            blockPrefOff[b] = prefArena.pos;
+            if (lcp > 0) {
+                prefArena.append(first, 0, lcp);
+            }
+            for (int i = start; i < end; i++) {
+                int oi = order[i];
+                byte[] raw = canon[oi];
+                outVals[i] = values[oi];
+                insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, raw.length), i);
+                rawSufOff[i] = rawSufArena.pos;
+                int rem = raw.length - lcp;
+                if (rem > 0) {
+                    rawSufArena.append(raw, lcp, rem);
+                }
+            }
+        }
+        blockPrefOff[numBlocks] = prefArena.pos;
+        rawSufOff[n] = rawSufArena.pos;
+
+        byte[] prefExact = prefArena.toExactArray();
+        if (mode == Mode.BLOCK_PREFIX_RAW) {
+            return new SwissCsrStringMap<>(Mode.BLOCK_PREFIX_RAW, fastAscii, n, numGroups,
+                    ctrl, idx, outVals, rawSufArena.toExactArray(), rawSufOff,
+                    prefExact, blockPrefOff, null);
+        }
+        return encodeBlockSuffixesSingleChar(n, fastAscii, numGroups, ctrl, idx, outVals,
+                prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+    }
+
+    /* ===================== Hot-Path O(1) Swiss Lookup (0 B/op) ===================== */
+
+    @Override
+    public int size() {
+        return size;
+    }
+
+    @Override
+    public boolean isEmpty() {
+        return size == 0;
+    }
+
+    @Override
+    public V put(String key, V value) {
+        throw new UnsupportedOperationException("SwissCsrStringMap is immutable");
+    }
+
+    @Override
+    public V remove(Object key) {
+        throw new UnsupportedOperationException("SwissCsrStringMap is immutable");
+    }
+
+    @Override
+    public void clear() {
+        throw new UnsupportedOperationException("SwissCsrStringMap is immutable");
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public V get(Object key) {
+        int entryIdx = findIndex(key);
+        return entryIdx >= 0 ? (V) values[entryIdx] : null;
+    }
+
+    @Override
+    public boolean containsKey(Object key) {
+        return findIndex(key) >= 0;
+    }
+
+    private int findIndex(Object key) {
+        if (size == 0 || !(key instanceof String s)) {
+            return -1;
+        }
+        if (allFastAscii) {
+            return findIndexFastAscii(s);
+        }
+        return findIndexGeneral(s);
+    }
+
+    private int findIndexFastAscii(String s) {
+        // Cached String.hashCode() matches poly31(rawAsciiBytes) bit-for-bit -> O(1) on misses!
+        long h = mix64(s.hashCode());
+        long h2Broad = ((h >>> 57) & 0x7FL) * REPEAT_01;
+        int nGroups = this.numGroups;
+        int g = fastRange32((int) h, nGroups);
+        byte[] c = this.ctrl;
+        int[] indices = this.idx;
+
+        while (true) {
+            int base = g << 3;
+            long word = (long) LONG_LE.get(c, base);
+            long x = word ^ h2Broad;
+            long match = (x - REPEAT_01) & ~x & REPEAT_80;
+            while (match != 0L) {
+                int slot = base + (Long.numberOfTrailingZeros(match) >>> 3);
+                int entryIdx = indices[slot];
+                if (matchesEntryFastAscii(entryIdx, s)) {
+                    return entryIdx;
+                }
+                match &= match - 1L;
+            }
+            if ((word & REPEAT_80) != 0L) {
+                return -1;
+            }
+            if (++g == nGroups) {
+                g = 0;
+            }
+        }
+    }
+
+    private int findIndexGeneral(String s) {
+        byte[] raw = HopeEncoder.encodeCanonicalUtf8(s);
+        long h = hashRawBytes(raw, 0, raw.length);
+        long h2Broad = ((h >>> 57) & 0x7FL) * REPEAT_01;
+        int nGroups = this.numGroups;
+        int g = fastRange32((int) h, nGroups);
+        byte[] c = this.ctrl;
+        int[] indices = this.idx;
+
+        while (true) {
+            int base = g << 3;
+            long word = (long) LONG_LE.get(c, base);
+            long x = word ^ h2Broad;
+            long match = (x - REPEAT_01) & ~x & REPEAT_80;
+            while (match != 0L) {
+                int slot = base + (Long.numberOfTrailingZeros(match) >>> 3);
+                int entryIdx = indices[slot];
+                if (matchesEntryBytes(entryIdx, raw)) {
+                    return entryIdx;
+                }
+                match &= match - 1L;
+            }
+            if ((word & REPEAT_80) != 0L) {
+                return -1;
+            }
+            if (++g == nGroups) {
+                g = 0;
+            }
+        }
+    }
+
+    private boolean matchesEntryFastAscii(int i, String s) {
+        int dOff = dataOff[i];
+        int dEnd = dataOff[i + 1];
+        return switch (mode) {
+            case PACKED_RAW -> matchRawSliceFastAscii(s, 0, s.length(), dataArena, dOff, dEnd);
+            case HOPE_ALM -> encoder.matchesEncodedFastAscii(s, 0, dataArena, dOff, dEnd);
+            case BLOCK_PREFIX_RAW -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                int sLen = dEnd - dOff;
+                if (s.length() != pLen + sLen) {
+                    yield false;
+                }
+                yield matchRawSliceFastAscii(s, 0, pLen, blockPrefArena, pOff, pEnd)
+                        && matchRawSliceFastAscii(s, pLen, sLen, dataArena, dOff, dEnd);
+            }
+            case BLOCK_PREFIX_SC -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                if (s.length() < pLen || !matchRawSliceFastAscii(s, 0, pLen, blockPrefArena, pOff, pEnd)) {
+                    yield false;
+                }
+                yield encoder.matchesEncodedFastAscii(s, pLen, dataArena, dOff, dEnd);
+            }
+        };
+    }
+
+    private boolean matchesEntryBytes(int i, byte[] raw) {
+        int dOff = dataOff[i];
+        int dEnd = dataOff[i + 1];
+        return switch (mode) {
+            case PACKED_RAW -> raw.length == (dEnd - dOff)
+                    && Arrays.equals(raw, 0, raw.length, dataArena, dOff, dEnd);
+            case HOPE_ALM -> encoder.matchesEncodedBytes(raw, 0, raw.length, dataArena, dOff, dEnd);
+            case BLOCK_PREFIX_RAW -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                int sLen = dEnd - dOff;
+                yield raw.length == pLen + sLen
+                        && Arrays.equals(raw, 0, pLen, blockPrefArena, pOff, pEnd)
+                        && Arrays.equals(raw, pLen, raw.length, dataArena, dOff, dEnd);
+            }
+            case BLOCK_PREFIX_SC -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                yield raw.length >= pLen
+                        && Arrays.equals(raw, 0, pLen, blockPrefArena, pOff, pEnd)
+                        && encoder.matchesEncodedBytes(raw, pLen, raw.length, dataArena, dOff, dEnd);
+            }
+        };
+    }
+
+    private static boolean matchRawSliceFastAscii(String s, int sStart, int len,
+                                                  byte[] arena, int aOff, int aEnd) {
+        if (len != aEnd - aOff) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            if (s.charAt(sStart + i) != (arena[aOff + i] & 0xFF)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* ===================== Ordered Operations (O(1) Ends, O(log N) Floor/Ceiling) ===================== */
+
+    public String firstKey() {
+        if (size == 0) {
+            throw new NoSuchElementException();
+        }
+        return decodeEntry(0, null);
+    }
+
+    public String lastKey() {
+        if (size == 0) {
+            throw new NoSuchElementException();
+        }
+        return decodeEntry(size - 1, null);
+    }
+
+    /** Returns the greatest key {@code <= target}, or {@code null} if none exists. */
+    public String floorKey(String target) {
+        Objects.requireNonNull(target, "target");
+        if (size == 0) {
+            return null;
+        }
+        int pos = lowerBound(target);
+        if (pos < size && compareEntryToTarget(pos, target) == 0) {
+            return decodeEntry(pos, null);
+        }
+        return pos > 0 ? decodeEntry(pos - 1, null) : null;
+    }
+
+    /** Returns the least key {@code >= target}, or {@code null} if none exists. */
+    public String ceilingKey(String target) {
+        Objects.requireNonNull(target, "target");
+        if (size == 0) {
+            return null;
+        }
+        int pos = lowerBound(target);
+        return pos < size ? decodeEntry(pos, null) : null;
+    }
+
+    private int lowerBound(String target) {
+        int lo = 0;
+        int hi = size;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (compareEntryToTarget(mid, target) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    private int compareEntryToTarget(int i, String target) {
+        if (mode == Mode.PACKED_RAW) {
+            int off = dataOff[i];
+            int end = dataOff[i + 1];
+            if (allFastAscii && HopeEncoder.isFastAsciiString(target)) {
+                return compareRawFastAscii(dataArena, off, end, target);
+            }
+            byte[] tRaw = HopeEncoder.encodeCanonicalUtf8(target);
+            return Arrays.compareUnsigned(dataArena, off, end, tRaw, 0, tRaw.length);
+        }
+        if (mode == Mode.BLOCK_PREFIX_RAW) {
+            int b = i >>> BLOCK_SHIFT;
+            int pOff = blockPrefOff[b];
+            int pEnd = blockPrefOff[b + 1];
+            int dOff = dataOff[i];
+            int dEnd = dataOff[i + 1];
+            if (allFastAscii && HopeEncoder.isFastAsciiString(target)) {
+                int pLen = pEnd - pOff;
+                int tLen = target.length();
+                int minP = Math.min(pLen, tLen);
+                for (int k = 0; k < minP; k++) {
+                    int cmp = (blockPrefArena[pOff + k] & 0xFF) - target.charAt(k);
+                    if (cmp != 0) return cmp;
+                }
+                if (tLen < pLen) return 1;
+                return compareRawFastAscii(dataArena, dOff, dEnd, target, pLen);
+            }
+        }
+        // Order-preserving general fallback: decode entry (only ~log2(N) steps on rare floor/ceiling calls)
+        String key = decodeEntry(i, null);
+        if (allFastAscii && HopeEncoder.isFastAsciiString(target)) {
+            return key.compareTo(target);
+        }
+        byte[] kRaw = HopeEncoder.encodeCanonicalUtf8(key);
+        byte[] tRaw = HopeEncoder.encodeCanonicalUtf8(target);
+        return Arrays.compareUnsigned(kRaw, 0, kRaw.length, tRaw, 0, tRaw.length);
+    }
+
+    private static int compareRawFastAscii(byte[] arena, int off, int end, String target) {
+        return compareRawFastAscii(arena, off, end, target, 0);
+    }
+
+    private static int compareRawFastAscii(byte[] arena, int off, int end, String target, int tStart) {
+        int aLen = end - off;
+        int tLen = target.length() - tStart;
+        int min = Math.min(aLen, tLen);
+        for (int k = 0; k < min; k++) {
+            int cmp = (arena[off + k] & 0xFF) - target.charAt(tStart + k);
+            if (cmp != 0) return cmp;
+        }
+        return Integer.compare(aLen, tLen);
+    }
+
+    /* ===================== Sorted Iteration ===================== */
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void forEach(BiConsumer<? super String, ? super V> action) {
+        Objects.requireNonNull(action);
+        int n = this.size;
+        if (n == 0) {
+            return;
+        }
+        byte[] scratch = new byte[256];
+        Object[] vals = this.values;
+        for (int i = 0; i < n; i++) {
+            action.accept(decodeEntry(i, scratch), (V) vals[i]);
+        }
+    }
+
+    private String decodeEntry(int i, byte[] scratch) {
+        int dOff = dataOff[i];
+        int dLen = dataOff[i + 1] - dOff;
+        return switch (mode) {
+            case PACKED_RAW -> HopeEncoder.decodeRawBytesToString(dataArena, dOff, dLen, allFastAscii);
+            case HOPE_ALM -> encoder.decode(dataArena, dOff, dLen, scratch);
+            case BLOCK_PREFIX_RAW -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pLen = blockPrefOff[b + 1] - pOff;
+                int total = pLen + dLen;
+                if (total == 0) {
+                    yield "";
+                }
+                byte[] buf = (scratch != null && scratch.length >= total) ? scratch : new byte[total];
+                if (pLen > 0) {
+                    System.arraycopy(blockPrefArena, pOff, buf, 0, pLen);
+                }
+                if (dLen > 0) {
+                    System.arraycopy(dataArena, dOff, buf, pLen, dLen);
+                }
+                yield HopeEncoder.decodeRawBytesToString(buf, 0, total, allFastAscii);
+            }
+            case BLOCK_PREFIX_SC -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pLen = blockPrefOff[b + 1] - pOff;
+                yield encoder.decodeWithPrefix(blockPrefArena, pOff, pLen, dataArena, dOff, dLen, scratch);
+            }
+        };
+    }
+
+    @Override
+    public Set<Map.Entry<String, V>> entrySet() {
+        return new AbstractSet<>() {
+            @Override
+            public int size() {
+                return size;
+            }
+
+            @Override
+            public boolean contains(Object o) {
+                if (!(o instanceof Map.Entry<?, ?> e) || !(e.getKey() instanceof String k)) {
+                    return false;
+                }
+                int i = findIndex(k);
+                return i >= 0 && Objects.equals(values[i], e.getValue());
+            }
+
+            @Override
+            public Iterator<Map.Entry<String, V>> iterator() {
+                return new Iterator<>() {
+                    private int cursor;
+                    private final byte[] scratch = new byte[256];
+
+                    @Override
+                    public boolean hasNext() {
+                        return cursor < size;
+                    }
+
+                    @Override
+                    @SuppressWarnings("unchecked")
+                    public Map.Entry<String, V> next() {
+                        if (cursor >= size) {
+                            throw new NoSuchElementException();
+                        }
+                        int i = cursor++;
+                        return new SimpleImmutableEntry<>(decodeEntry(i, scratch), (V) values[i]);
+                    }
+                };
+            }
+        };
+    }
+
+    /* ===================== Swiss Table & Utility Helpers ===================== */
+
+    private static int computeNumGroups(int n) {
+        // Exact 87.5% max load (7 occupied per 8-slot group) -> 5.71 B/ent at EVERY N!
+        return Math.max(1, (n + 6) / 7);
+    }
+
+    private static byte[] allocCtrl(int numGroups) {
+        byte[] ctrl = new byte[(numGroups << 3) + 8];
+        Arrays.fill(ctrl, CTRL_EMPTY);
+        return ctrl;
+    }
+
+    private static void insertSwiss(byte[] ctrl, int[] idx, int numGroups, long hash, int entryIdx) {
+        byte h2 = (byte) ((hash >>> 57) & 0x7FL);
+        int g = fastRange32((int) hash, numGroups);
+        while (true) {
+            int base = g << 3;
+            long word = (long) LONG_LE.get(ctrl, base);
+            long empty = word & REPEAT_80;
+            if (empty != 0L) {
+                int slot = base + (Long.numberOfTrailingZeros(empty) >>> 3);
+                ctrl[slot] = h2;
+                idx[slot] = entryIdx;
+                return;
+            }
+            if (++g == numGroups) {
+                g = 0;
+            }
+        }
+    }
+
+    private static int fastRange32(int hash32, int bound) {
+        return (int) (((hash32 & 0xFFFF_FFFFL) * (bound & 0xFFFF_FFFFL)) >>> 32);
+    }
+
+    private static long hashRawBytes(byte[] raw, int off, int len) {
+        int h = 0;
+        for (int i = off, end = off + len; i < end; i++) {
+            h = 31 * h + (raw[i] & 0xFF);
+        }
+        return mix64(h);
+    }
+
+    private static long mix64(int h32) {
+        long z = (h32 & 0xFFFF_FFFFL) + 0x9E37_79B9_7F4A_7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58_476D_1CE4_E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D0_49BB_1331_11EBL;
+        return z ^ (z >>> 31);
+    }
+
+    private static void mergeSort(int[] order, int[] scratch, int lo, int hi, byte[][] canon) {
+        int len = hi - lo;
+        if (len <= 16) {
+            for (int i = lo + 1; i < hi; i++) {
+                int keyIdx = order[i];
+                byte[] kb = canon[keyIdx];
+                int j = i - 1;
+                while (j >= lo && Arrays.compareUnsigned(canon[order[j]], kb) > 0) {
+                    order[j + 1] = order[j];
+                    j--;
+                }
+                order[j + 1] = keyIdx;
+            }
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        mergeSort(order, scratch, lo, mid, canon);
+        mergeSort(order, scratch, mid, hi, canon);
+        if (Arrays.compareUnsigned(canon[order[mid - 1]], canon[order[mid]]) <= 0) {
+            return;
+        }
+        int i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) {
+            if (Arrays.compareUnsigned(canon[order[i]], canon[order[j]]) <= 0) {
+                scratch[k++] = order[i++];
+            } else {
+                scratch[k++] = order[j++];
+            }
+        }
+        while (i < mid) scratch[k++] = order[i++];
+        while (j < hi) scratch[k++] = order[j++];
+        System.arraycopy(scratch, lo, order, lo, len);
+    }
+
+    private static final class ByteArenaBuilder {
+        byte[] buf;
+        int pos;
+
+        ByteArenaBuilder(int initCap) {
+            this.buf = new byte[Math.max(16, initCap)];
+        }
+
+        void append(byte[] src, int off, int len) {
+            if (len == 0) return;
+            int need = pos + len;
+            if (need > buf.length) {
+                buf = Arrays.copyOf(buf, Math.max(need, buf.length << 1));
+            }
+            System.arraycopy(src, off, buf, pos, len);
+            pos = need;
+        }
+
+        byte[] toExactArray() {
+            return (pos == buf.length) ? buf : Arrays.copyOf(buf, pos);
+        }
+    }
+}

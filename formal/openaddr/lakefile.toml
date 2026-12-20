@@ -1,0 +1,5 @@
+name = "openaddr"
+defaultTargets = ["OpenAddr"]
+
+[[lean_lib]]
+name = "OpenAddr"

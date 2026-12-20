@@ -1,0 +1,5 @@
+name = "artolc"
+defaultTargets = ["ArtOlc"]
+
+[[lean_lib]]
+name = "ArtOlc"

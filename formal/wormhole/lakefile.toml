@@ -1,0 +1,6 @@
+name = "wormhole"
+version = "0.1.0"
+defaultTargets = ["Wormhole"]
+
+[[lean_lib]]
+name = "Wormhole"

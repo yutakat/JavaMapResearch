@@ -1,0 +1,6 @@
+name = "concswiss"
+version = "0.1.0"
+defaultTargets = ["ConcSwiss"]
+
+[[lean_lib]]
+name = "ConcSwiss"

@@ -1,0 +1,5 @@
+name = "art"
+defaultTargets = ["Art"]
+
+[[lean_lib]]
+name = "Art"
