@@ -1,5 +1,7 @@
 # Cutting-Edge `java.util.Map` Implementations & Formal Verification Lab
 
+**English** | [日本語](README_ja.md)
+
 An experimental lab for formally modeling, optimizing, implementing, and benchmarking cutting-edge `java.util.Map` data structures in **Java 25** against JDK baselines.
 
 Every non-JDK structure follows a **formal-first pipeline**:

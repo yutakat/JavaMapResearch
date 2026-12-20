@@ -1,0 +1,197 @@
+# 最先端 `java.util.Map` 実装 & 形式検証ラボ
+
+[English](README.md) | **日本語**
+
+最先端の `java.util.Map` / `ConcurrentMap` データ構造を **Java 25** 上で形式モデリング・最適化・実装し、JDK 標準実装と徹底的にベンチマーク比較するための実験ラボです。
+
+非 JDK データ構造はすべて **形式検証ファースト（Formal-First）パイプライン** で開発しています：
+1. **Lean 4 形式モデル** — コア不変条件、ビットレベル符号化、代数・SWAR 最適化、および並行プロトコルを `sorry` ゼロ・標準公理のみで機械証明します。
+2. **Java 25 実装 & チューニング** — 証明済み設計を、フラットかつキャッシュ効率に優れた `VarHandle` SWAR / BMI2 (`Long.compress`) / `ByteVector` SIMD のゼロアロケーション・ホットパスへと落とし込みます。
+3. **厳密な検証 & 計測** — JUnit 5 コントラクト・ファズ・8スレッド並行ストレステスト（**122 テスト**）、OpenJDK **JOL** による構造・総ヒープメモリ解析、OpenJDK **JMH** によるレイテンシ／スループットおよび GC アロケーション（`-prof gc`）計測（`N = 16` ～ `1,048,576`）。
+
+> - **13 種フルベンチマーク & JOL 結果（512k / 900k / 1M の L3→DRAM 境界を含む）**: [`docs/benchmark.md`](docs/benchmark.md)
+> - **設計ログ・最適化履歴・不採用実験の記録**: [`docs/experiments.md`](docs/experiments.md)
+> - **充填率（Fill-Factor）実験（Elastic & Funnel の `0.90` vs `0.80` vs `0.75`）**: [`docs/fill-factor-experiment.md`](docs/fill-factor-experiment.md)
+> - **長文テキストのプレフィックス圧縮ベンチマーク（`UUID`, `SFDC_ID18`, `URL`）**: [`docs/long-text-benchmark.md`](docs/long-text-benchmark.md)
+> - **2 階層マップベンチマーク（`Map<String, Map<String, Object>>`）**: [`docs/two-level-benchmark.md`](docs/two-level-benchmark.md)
+> - **並行マップベンチマーク（`ConcurrentSwissHashMap`, `ConcurrentArtOlcMap`, `ArenaConcurrentArtOlcMap` vs. `ConcurrentHashMap` & `ConcurrentSkipListMap`）**: [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)
+
+---
+
+## 実装済み `Map` バリアント一覧
+
+汎用ベンチマーク対象の 13 バリアントは [`MapVariant`](src/main/java/io/github/maps/variant/MapVariant.java) に登録されています：
+
+| バリアント | 順序性 | 参考文献 / 論文・設計概要 | 形式モデル | Java 実装 |
+|---|---|---|---|---|
+| `JDK_HASH_MAP` | 順不同 | JDK `java.util.HashMap`（可変ベースライン） | — | JDK |
+| `JDK_IMMUTABLE_MAP` | 順不同 | JDK `Map.ofEntries` / `MapN`（不変ベースライン） | — | JDK |
+| `JDK_TREE_MAP` | 順序付き | JDK `java.util.TreeMap`（順序付きベースライン） | — | JDK |
+| **`ART_MAP`** | 順序付き | Leis, Kemper, Neumann, *ART*（ICDE 2013; 楽観的 `prefix8`、インライン `Node4` + SWAR `Node16`） | [`formal/art/`](formal/art/) | [`impl/art/ArtMap.java`](src/main/java/io/github/maps/impl/art/ArtMap.java) |
+| **`ARENA_ART_MAP`** | 順序付き | アリーナ集約 *ART*（32bit タグ `kind\|nodeId`、`byte[][]` スラブ + `Node1` + `ByteVector` `Node16`、侵入型フリーリスト） | [`formal/art/`](formal/art/) | [`impl/art/ArenaArtMap.java`](src/main/java/io/github/maps/impl/art/ArenaArtMap.java) |
+| `ConcurrentArtOlcMap<K, V>` *（並行）* | 順序付き | Leis ら *ART-OLC*（DaMoN 2016; 64bit `versionLock`、楽観的 `prefix8` 高速更新、ロックフリー Leaf CAS、フラットスタック `forEach`） | [`formal/artolc/`](formal/artolc/) | [`impl/art/ConcurrentArtOlcMap.java`](src/main/java/io/github/maps/impl/art/ConcurrentArtOlcMap.java) |
+| `ArenaConcurrentArtOlcMap<K, V>` *（並行）* | 順序付き | アリーナ集約 *ART-OLC*（`byte[][]` スラブ + `ByteVector` `Node16` + 並列 32bit `int[][] vers` + 16 ストライプ zero-GC `FreeStripePool`） | [`formal/artolc/`](formal/artolc/) | [`impl/art/ArenaConcurrentArtOlcMap.java`](src/main/java/io/github/maps/impl/art/ArenaConcurrentArtOlcMap.java) |
+| `StringArenaArtMap<V>` *（特化）* | 順序付き | キー吸収型 `Map<String, V>`（`byte[][] suffixArena` により `String` オブジェクト自体を破棄 + `ByteVector` `Node16`） | [`formal/art/`](formal/art/) | [`impl/art/StringArenaArtMap.java`](src/main/java/io/github/maps/impl/art/StringArenaArtMap.java) |
+| `TwoLevelArenaArtMap<V>` *（特化）* | 順序付き | 単一トライ `Map<String, Map<String, V>>`（`k1+0x01+k2`、ゼロコピー `SubMapView` を C2 スカラ置換で `0 B/op` 化） | [`formal/art/`](formal/art/) | [`impl/art/TwoLevelArenaArtMap.java`](src/main/java/io/github/maps/impl/art/TwoLevelArenaArtMap.java) |
+| `CsrTwoLevelMap<V>` *（特化）* | 順序付き | 不変 CSR `Map<String, Map<String, V>>`（`first[]`, `offsets[]`, `second[]`, `values[]` — 計 5 オブジェクト、2 回の二分探索） | — | [`impl/csr/CsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/CsrTwoLevelMap.java) |
+| `HopeCsrTwoLevelMap<V>` *（特化）* | 順序付き | キー吸収バイトパック / HOPE（`RAW`, `SINGLE_CHAR`, `ALM`）CSR + 64bit `LONG_BE` SWAR 二分探索 | [`formal/hope/`](formal/hope/) | [`impl/csr/HopeCsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/HopeCsrTwoLevelMap.java) |
+| `SwissCsrTwoLevelMap<V>` *（特化）* | 整列行 / Hash | CSR（`STRING`, `PACKED_RAW`, `HOPE_ALM`）+ フラット広域 87.5% 充填 SWAR Swiss インデックス（グループ別テーブル不要） | [`formal/openaddr/`](formal/openaddr/) | [`impl/csr/SwissCsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/SwissCsrTwoLevelMap.java) |
+| `RadixCsrTwoLevelMap<V>` *（特化）* | 順序付き | CSR（`STRING`, `PACKED_RAW`, `HOPE_ALM`）+ 粗粒度 Block-16 ART フォレスト & ブランチレス L1 二分探索 | [`formal/art/`](formal/art/) | [`impl/csr/RadixCsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/RadixCsrTwoLevelMap.java) |
+| `HopeImmutableArtMap<V>` *（特化）* | 順序付き | HOPE（SIGMOD 2020; Hu-Tucker Single-Char & ALM、サンプリングまたは ART `Node1` ガイドによる凍結）+ 厳密サイズ不変 Arena ART | [`formal/hope/`](formal/hope/) | [`impl/hope/HopeImmutableArtMap.java`](src/main/java/io/github/maps/impl/hope/HopeImmutableArtMap.java) |
+| `SwissCsrStringMap<V>` *（特化）* | 整列 / Hash | `StringArenaArtMap` から直接凍結する 1 階層不変キー吸収 CSR（`PACKED_RAW`, `HOPE_ALM`, `BLOCK_PREFIX_RAW`, `BLOCK_PREFIX_SC`）+ 87.5% SWAR Swiss 索引 | [`formal/hope/`](formal/hope/) | [`impl/csr/SwissCsrStringMap.java`](src/main/java/io/github/maps/impl/csr/SwissCsrStringMap.java) |
+| **`HOT_MAP`** | 順序付き | Binna ら *HOT*（SIGMOD 2018） | [`formal/hot/`](formal/hot/) | [`impl/hot/HotMap.java`](src/main/java/io/github/maps/impl/hot/HotMap.java) |
+| **`WORMHOLE_MAP`** | 順序付き | Wu, Ni, Jiang, *Wormhole*（EuroSys 2019） | [`formal/wormhole/`](formal/wormhole/) | [`impl/wormhole/WormholeMap.java`](src/main/java/io/github/maps/impl/wormhole/WormholeMap.java) |
+| **`ARENA_WORMHOLE_MAP`** | 順序付き | アリーナ集約 *Wormhole*（チャンク `byte[][]` リーフ / `Meta8`/`Meta16`/`MetaFull` スラブ + フラット `anchorArena`） | [`formal/wormhole/`](formal/wormhole/) | [`impl/wormhole/ArenaWormholeMap.java`](src/main/java/io/github/maps/impl/wormhole/ArenaWormholeMap.java) |
+| **`ART_WORMHOLE_MAP`** | 順序付き | ART バックエンド *Wormhole*（経路圧縮 Anchor ART + アリーナ集約 64 エントリ SWAR リーフ） | [`formal/artwormhole/`](formal/artwormhole/) | [`impl/wormhole/ArtWormholeMap.java`](src/main/java/io/github/maps/impl/wormhole/ArtWormholeMap.java) |
+| **`ELASTIC_HASH_MAP`** | 順不同 | Farach-Colton, Krapivin, Kuszmaul（arXiv:2501.02305 §2, 2025） | [`formal/openaddr/`](formal/openaddr/) | [`impl/openaddr/ElasticHashMap.java`](src/main/java/io/github/maps/impl/openaddr/ElasticHashMap.java) |
+| **`FUNNEL_HASH_MAP`** | 順不同 | Farach-Colton, Krapivin, Kuszmaul（arXiv:2501.02305 §3, 2025） | [`formal/openaddr/`](formal/openaddr/) | [`impl/openaddr/FunnelHashMap.java`](src/main/java/io/github/maps/impl/openaddr/FunnelHashMap.java) |
+| **`SWISS_HASH_MAP`** | 順不同 | Kulukundis, *SwissTable*（`absl::flat_hash_map`, CppCon 2017） | [`formal/openaddr/OpenAddr/Swiss.lean`](formal/openaddr/OpenAddr/Swiss.lean) | [`impl/openaddr/SwissHashMap.java`](src/main/java/io/github/maps/impl/openaddr/SwissHashMap.java) |
+| `ConcurrentSwissHashMap<K, V>` *（並行）* | 順不同 | 楽観的リード並行 SwissTable（同一キャッシュライン 16B `ctrl64`+`verLock64`、zero-`verLock` `getMiss`、協調 64 グループ・リサイズ） | [`formal/concswiss/`](formal/concswiss/) | [`impl/openaddr/ConcurrentSwissHashMap.java`](src/main/java/io/github/maps/impl/openaddr/ConcurrentSwissHashMap.java) |
+| **`CUCKOO_HASH_MAP`** | 順不同 | Dietzfelbinger & Weidling（2007）; 8 スロット 2-Choice Cuckoo（再配置あり） | [`formal/openaddr/OpenAddr/Cuckoo.lean`](formal/openaddr/OpenAddr/Cuckoo.lean) | [`impl/openaddr/CuckooHashMap.java`](src/main/java/io/github/maps/impl/openaddr/CuckooHashMap.java) |
+
+---
+
+## 主なベンチマーク結果（`N = 65,536`, JDK 25, x86-64）
+
+| バリアント | JOL 構造オーバーヘッド (`INT`/`STR`) | `getHit` (`INT`/`STR`) | `getMiss` (`INT`/`STR`) | `forEach` (`INT`/`STR`) | `remove+reinsert` Alloc | `buildPresized` `INT` (Alloc) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`SWISS_HASH_MAP`** | 18.00 B *(`87.5%` 時 10.29 B)* | **20.5 / 26.9 ns** | **14.6 / 19.7 ns** | 243.8 / 247.2 µs | **0 B/op** | 5.71 ms (1.18 MB) |
+| **`CUCKOO_HASH_MAP`** | **10.00 / 10.00 B** *(3 objs)* | **23.8 / 33.1 ns** | **18.2 / 31.1 ns** | 133.3 / 135.2 µs | **0 B/op** | 5.78 ms (**656 KB**) |
+| `JDK_HASH_MAP` | 40.00 / 40.00 B | 28.9 / 34.4 ns | 25.9 / 31.3 ns | 939.6 / 919.1 µs | 32 B/op | **4.30 ms** (2.62 MB) |
+| `JDK_IMMUTABLE_MAP` | 16.00 / 16.00 B | 32.3 / 42.0 ns | 42.0 / 86.9 ns | 670.3 / 662.7 µs | — | 6.32 ms (3.41 MB) |
+| **`ELASTIC_HASH_MAP`** | 10.13 / 10.13 B | 49.7 / 71.8 ns | 68.9 / 101.6 ns | 81.5 / 83.1 µs | **0 B/op** | 6.10 ms (664 KB) |
+| **`FUNNEL_HASH_MAP`** | 10.01 / 10.01 B | 69.8 / 87.1 ns | 76.0 / 100.8 ns | 83.8 / 83.5 µs | **0 B/op** | **4.75 ms (656 KB)** |
+| **`ARENA_ART_MAP`** *(順序)* | 20.00 / 19.65 B *(72–76 objs)* | **54.6 / 121.8 ns** | **44.3** / 20.8 ns | 1,125.3 / 1,026.2 µs | **0 B/op** | **6.88 ms (1.38 MB)** |
+| **`ART_MAP`** *(順序)* | 41.26 / 46.28 B | 61.2 / 126.5 ns | 47.1 / **17.6 ns** | 1,068.8 / 893.6 µs | 41.9 / 43.9 B/op | 6.88 ms (2.90 MB) |
+| **`ART_WORMHOLE_MAP`** *(順序)* | **10.11 / 10.32 B** *(1.4k objs)* | 91.3 / 194.1 ns | 85.1 / 81.5 ns | 42.7 / 43.3 µs | **0 B/op** | 13.11 ms (1.48 MB) |
+| **`ARENA_WORMHOLE_MAP`** *(順序)* | 10.63 / 11.87 B *(**66–71 objs**)* | 163.1 / 270.3 ns | 143.3 / 132.8 ns | 45.3 / 44.7 µs | **0 B/op** | 13.94 ms (1.52 MB) |
+| **`WORMHOLE_MAP`** *(順序)* | 13.03 / 14.65 B | 151.8 / 219.3 ns | 134.3 / 118.4 ns | **40.6 / 41.8 µs** | **0 B/op** | 15.90 ms (1.64 MB) |
+| **`HOT_MAP`** *(順序)* | 13.20 / 14.94 B | 153.8 / 214.2 ns | 159.3 / 275.6 ns | 152.3 / 151.5 µs | 0 / 12.9 B/op | 22.26 ms (5.61 MB) |
+| `JDK_TREE_MAP` *(順序)* | 40.00 / 40.00 B | 315.9 / 491.7 ns | 363.8 / 141.6 ns | 1,482.8 / 1,492.7 µs | 40 B/op | 23.36 ms (2.62 MB) |
+
+- **2.4 分の 1 のメモリ & わずか `8` オブジェクトで `ConcurrentHashMap` を上回る並行順不同マップ（`ConcurrentSwissHashMap`）**: Lean 4 形式検証済み（`formal/concswiss/`、10/10 Lake ジョブ、`sorry` ゼロ）。16B に同居させた `ctrl64`+`verLock64`、zero-`verLock` `getMiss`、C2 インライン化 Probe-0 `put`/`remove`、協調 64 グループ・リサイズを採用。`65k` で **`20.00 B/ent`・わずか `8` オブジェクト**（`ConcurrentHashMap` の `48.00 B/ent`・`65,538` オブジェクト比で **オブジェクト数 8,192 分の 1**、`1M` でも **`8` vs `1,048,578` オブジェクト**！）、チャーン時の GC アロケーションを完全排除（**`0.001 B/op`** vs `32 B/op`）、`forEach` は **2.1 倍高速**（`561–588 µs` vs `1,173–1,234 µs`）。8 スレッドでも `65k` `INT` の `getHit`（`145.3` vs `136.4`）・`getMiss`（**`204.3` vs `172.4 ops/µs`**）・`readHeavy95`（`127.0` vs `119.5` `INT`、`76.0` vs `75.4` `STR`）・`churnRemoveReinsert`（`22.6` vs `20.1`）、および `1M` の `readHeavy95`（**`61.7` vs `45.1` — 1.37 倍高速**）と `STR` `getMiss`（`63.2` vs `59.1`）で `ConcurrentHashMap` を上回ります。詳細は [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)。
+- **`ConcurrentSkipListMap` を 4 倍～11 倍上回り、メモリ量でも `ConcurrentSkipListMap`・`ConcurrentHashMap` 双方を下回る並行順序付きマップ（ART-OLC）**: Lean 4 形式検証済み（`formal/artolc/`、12/12 Lake ジョブ、`sorry` ゼロ）。8 スレッド（`N = 65,536`）で **`ConcurrentArtOlcMap`** は `getHit` **`54.9 / 18.8 / 11.5 ops/µs`**、`getMiss` **`65.9 / 60.3 / 10.8 ops/µs`**、`putUpdate100` **`48.8 / 14.8 / 9.5 ops/µs`**（`INTEGER`/`STRING`/`URL` — **`ConcurrentSkipListMap` の 4.0 倍～10.7 倍高速**、`INTEGER` 更新は `ConcurrentHashMap` の **83%** に肉薄！）、100% 構造チャーンでも **`10.1 / 4.7 / 1.9 ops/µs`**。アリーナ版 **`ArenaConcurrentArtOlcMap`** は構造メモリを **`28.5–33.1 B/ent`・`160–182` オブジェクト** まで圧縮（`ConcurrentSkipListMap` の `36.0–37.8 B/ent`・`~99k` オブジェクト比で **オブジェクト数約 600 分の 1・8～21% 省メモリ**、`ConcurrentHashMap` 比 **31～41% 省メモリ**）、8T `STRING` ヒット（`21.5 ops/µs`）や `STRING`/`URL` 更新（`16.0 / 10.5 ops/µs`）ではオブジェクト版 ART-OLC をも上回り、100% 構造チャーンの GC アロケーションを **`~0.01–0.03 B/op`**（SkipList は `60 B/op`）へ削減します。詳細は [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)。
+- **2 階層マップ（14 種比較）: `SwissCsrTwoLevelMap<V>`（ヒット `75–109 ns`、スキャン `0.039–0.479 µs`）、`HopeCsrTwoLevelMap<V>`（ヒープ 5.1 分の 1）、`TwoLevelArenaArtMap<V>`（可変でヒープ約 3 分の 1）**: `16,384×4` / `1,024×64` / `64×1,024`（`65k` エントリ）において、広域 87.5% SWAR Swiss 索引を付加した **`SwissCsrTwoLevelMap`** は CSR 検索を **3.4 倍～4.2 倍高速化**（`SWISS_CSR_STRING` **`109 / 81 / 75 ns`**、`SWISS_CSR_RAW` `231–249 ns`・`12–14` objs）、`HOPE_ALM` のミスも **2 倍～6 倍高速化**（`missK1` `41–117 ns`）し、**`iterateSubMap` 最速記録（`0.039 / 0.074 / 0.479 µs`, `0 B/op` — `HashMap<HashMap>` 比最大 33.5 倍高速）** を樹立。**`HOPE_CSR_ALM`** は総ヒープ最小記録 **`33.5 / 30.9 / 30.7 B/ent`**（値除く `17.5 / 14.9 / 14.7 B/ent`・`39` objs — `HashMap<HashMap>` 比 **総ヒープ 5.1 分の 1 / 値除く 8.8 分の 1**）を達成。可変版 **`TwoLevelArenaArtMap<V>`** も **`56.1 / 42.6 / 41.8 B/ent`**（`113–173` objs）を実現。詳細は [`docs/two-level-benchmark.md`](docs/two-level-benchmark.md)。
+- **1 階層総ヒープ最小記録（`StringArenaArtMap<V>` から凍結する `SwissCsrStringMap<V>`）& `Node1` ガイド HOPE**: 稼働中の `StringArenaArtMap<V>` をソート不要・`String` 生成ゼロのバイト DFS で 1 階層 **`SWISS_CSR_BLK16_SC`**（16 キー LCP ブロック + 厳密サフィックス頻度 Hu-Tucker `SINGLE_CHAR` + 厳密 87.5% SWAR Swiss 索引、**マップ+キー計わずか `21` オブジェクト**）へ凍結することで、**全 4 種の文字列分布すべてで 1 階層総ヒープ記録を更新**（`STRING` **`38.55 B/ent`**, `UUID` **`48.94 B/ent`**, `SFDC_ID18` **`38.15 B/ent`**, `URL` **`49.09 B/ent`** — `TreeMap`/`HashMap` 比 **総ヒープ 4.61 分の 1 / 値除く 6.36 分の 1**！）。さらに `HopeImmutableArtMap` 比で `getHit` **1.6～4.9 倍**（`173–289 ns`）、`getMiss` **6.5～16.3 倍**（`64–86 ns`）、`URL` 凍結 **3.4～6.8 倍**（`29.8 ms`）高速。ART `Node1` チェーンから直接学習する `toHopeImmutableArtMap` も `URL` `ALM` 構築時間を **2.0 倍短縮（`202 → 102 ms`）**。可変キー吸収型では **`StringArenaArtMap<V>`**（`URL` `55.6 B/ent`）が最良。詳細は [`docs/long-text-benchmark.md`](docs/long-text-benchmark.md#5-key-absorbing-prefix-compression-hope-encoding--1-level-swisscsr-freeze)。
+- **順序付き構造メモリ & 動的構築アロケーション最小記録（`ART_WORMHOLE_MAP`）**: Wormhole のハッシュ索引 `MetaTrieHT` を `~N/64` 個のリーフアンカーのみを管理する形式検証済み経路圧縮 **Anchor ART**（`formal/artwormhole/`）へ置換することで、**全 5 キー種すべてで順序付き構造メモリ記録を更新**（`65k` で **`10.11 B` `INT` / `10.32 B` `STR` / `10.20 B` `UUID` / `10.32 B` `SFDC_ID18` / `12.01 B` `URL`** — `URL @ 1k` でハッシュ版 Wormhole の **4.87～6.90 分の 1**、`HOT_MAP` にも全面勝利）。ハッシュ版 Wormhole 比で検索を **1.13～2.62 倍高速化**（`INT` `91.3 / 85.1 ns`、127B `URL` **`338.9 / 332.5 ns`** — `WORMHOLE_MAP` の **2.5 倍**、`HOT_MAP` の **1.7～1.9 倍**）、動的構築アロケーションも最小（**`1.03 MB` `INT` / `1.07 MB` `STR`**）、整列スキャンも `42.7 µs`（チャーン `0 B/op`）。GC 追跡オブジェクト数最小の順序付きマップは引き続き `ARENA_WORMHOLE_MAP`（**`66–79` オブジェクト**）。
+- **順序付きポイント検索 & 書き込み最速王（`ARENA_ART_MAP` & `ART_MAP`）**: `ARENA_ART_MAP` は `Node1/4/16/48/256` を GC 不可視の `byte[][]` スラブへ集約（**`20.00 / 19.65 B/ent`・わずか `72–76` オブジェクト** vs `ART_MAP` `84k–93k`）し、128bit `ByteVector` SIMD `Node16`（自動検出・ゼロフラグ SWAR フォールバック付き）により **`INT`（`54.6 / 44.3 ns`）・`STRING`（`121.8 ns`）・`UUID`（`107.0 / 134.9 ns`）** で最速（`TreeMap` の **4.0～8.2 倍高速**）、チャーン **`0 B/op`**。127B `URL` 検索では単一ジャンプ楽観的 `prefix8` を持つオブジェクト版 `ART_MAP`（**`194.6 / 214.5 ns`** — `HOT` の 2.9 倍、`TreeMap` の 4.2～4.9 倍）が最速。
+- **90% 高密度・高速のパレート最前線（再配置型 `CuckooHashMap`）**: **`10.00 B/ent`**（`HashMap` の 4.0 分の 1、`ImmutableMap` より 37% 省メモリ、**わずか `3` オブジェクト**、2 の累乗のこぎり波なし）で、同一 90% 密度の非再配置型 `Elastic`/`Funnel` より **2.1～4.2 倍高速**。`65k` ヒット・ミスで `JDK_HASH_MAP` を上回り、高充填 `900k` ミスで最速記録（**`59.0 ns` `INT` / `75.8 ns` `STR`**）。
+- **全スケール（`1k` → `1M`）で `java.util.HashMap` より高速（`SwissHashMap`）**: `1k`（`9.4` vs `11.6 ns`）、`56k`（**充填率 85.4%・`10.53 B/ent`**, `22.8` vs `28.0 ns`）、`65k`（`20.5` vs `28.9 ns`, **1.41 倍**）、`900k`（`71.2` vs `99.1 ns`, **1.39 倍**）、`1M`（`74.3` vs `96.4 ns`, **1.30 倍**）のすべてで `JDK_HASH_MAP` に勝利し、`1M` ミスでは **1.88 倍高速**（`42.0` vs `78.3 ns` `INT`、`48.1` vs `90.6 ns` `STR`）、わずか **3 オブジェクト**・チャーン `0 B/op`。
+- **36 倍高速な順序付き全件走査**: `WormholeMap` は 65,536 件を **40.6 µs**（~0.62 ns/件）で整列ストリーム走査。
+- **5.2 分の 1 の一括構築 GC アロケーション**: `FunnelHashMap`（`4.75 ms`, `656 KB`）と `CuckooHashMap`（`5.78 ms`, `656 KB`）はいずれも `JDK_IMMUTABLE_MAP`（`6.32 ms`, `3.41 MB`）より高速かつ **GC ゴミを 5.2 分の 1** に削減。
+
+全サイズ表（`N = 16 .. 1,048,576`）は [`docs/benchmark.md`](docs/benchmark.md)、最適化前後の差分や失敗実験（L1 常駐の Wormhole `MetaTrieHT` に Funnel Hashing を適用して 1.3～1.55 倍遅くなり差し戻した検証など）は [`docs/experiments.md`](docs/experiments.md) を参照してください。
+
+---
+
+## リポジトリ構成
+
+```text
+.
+├── docs/
+│   ├── benchmark.md                # 13 種フル JOL + JMH (-prof gc) ベンチマーク結果（16..1M）
+│   ├── concurrent-benchmark.md     # ConcurrentSwissHashMap, ART-OLC & Arena ART-OLC vs. ConcurrentHashMap & ConcurrentSkipListMap（1/4/8T, 65k/1M）
+│   ├── experiments.md              # 設計・最適化ログ（ART/ArenaART, ART-OLC, ConcurrentSwiss, Wormhole/ArtWormhole, Funnel MetaTrieHT, Vector/Cuckoo 検証）
+│   ├── fill-factor-experiment.md   # Elastic vs. Funnel 充填率スイープ（0.90 vs. 0.80 vs. 0.75）
+│   ├── long-text-benchmark.md      # UUID, SFDC_ID18, URL キーでのプレフィックス圧縮・HOPE・1 階層 SwissCsr 検証
+│   └── two-level-benchmark.md      # 2 階層 Map<String, Map<String, Object>> 検証（疎・均衡・密）
+├── formal/
+│   ├── art/                        # Adaptive Radix Tree の Lean 4 形式モデル（Node4/16/48/256, 楽観的 prefix8, 縮約）
+│   ├── artolc/                     # 並行 ART-OLC の Lean 4 形式モデル（VersionLock, LockCoupling, LeafProtocol, ArenaReuse）
+│   ├── artwormhole/                # ArtWormhole の Lean 4 形式モデル（Anchor ART floorAnchor + LeafPartition 分割/統合）
+│   ├── concswiss/                  # ConcurrentSwissHashMap の Lean 4 形式モデル（GroupLock, ProbeOrder, Migration）
+│   ├── hope/                       # HOPE の Lean 4 形式モデル（OPCodebook, Single-Char, バイトパディング, ALM 定理 1）
+│   ├── hot/                        # Height Optimized Trie の Lean 4 形式モデル（PEXT, SWAR, SPK 直接分割）
+│   ├── wormhole/                   # Wormhole の Lean 4 形式モデル（Bitmap256, Prefix16, 段階的分割/統合）
+│   └── openaddr/                   # Elastic, Funnel, SwissTable, Bucketed Cuckoo の Lean 4 形式モデル
+├── src/main/java/io/github/maps/
+│   ├── bench/                      # JMH ベンチマーク群（Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, TwoLevel, ConcurrentOrdered）
+│   ├── dataset/                    # 決定論的データセット生成器（INT, STR, UUID, SFDC_ID18, URL）
+│   ├── impl/
+│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper
+│   │   ├── csr/                    # SwissCsrStringMap（1 階層）, CsrTwoLevelMap, HopeCsrTwoLevelMap, SwissCsrTwoLevelMap, RadixCsrTwoLevelMap
+│   │   ├── hope/                   # HopeEncoder（Single-Char & ALM）, HopeImmutableArtMap
+│   │   ├── hot/                    # HotMap, HotNode, KeyEncoder
+│   │   ├── wormhole/               # WormholeMap, WormholeMetaTrie, ArenaWormholeMap, ArenaWormholeTrie, ArtWormholeMap, ArtWormholeIndex, WormholeKeyEncoder
+│   │   └── openaddr/               # ElasticHashMap, FunnelHashMap, SwissHashMap, ConcurrentSwissHashMap, CuckooHashMap, ByteVector/VectorSwissHashMap
+│   ├── jol/                        # JolMemoryAnalyzer
+│   └── variant/                    # MapVariant レジストリ
+└── src/test/java/io/github/maps/   # コントラクトテスト + ART / HOT / Wormhole / OpenAddr / 並行マップのファズ＆ストレステスト
+```
+
+---
+
+## クイックスタート
+
+### 1. ビルド & 全テスト実行（Java 25 + Maven）
+
+```bash
+mvn clean package
+```
+
+全 122 件の JUnit 5 コントラクト・ファズ・8 スレッド並行ストレステストを実行し、シェード済み uber-jar `target/benchmarks.jar` を生成します。
+
+### 2. Lean 4 形式モデルの検証（Lean `v4.36.0`）
+
+全 8 モデルが **エラー 0・警告 0・`sorry` 0**、標準公理（`propext`, `Classical.choice`, `Quot.sound`）のみでビルド通過します：
+
+```bash
+(cd formal/art && lake build)
+(cd formal/artolc && lake build)
+(cd formal/artwormhole && lake build)
+(cd formal/concswiss && lake build)
+(cd formal/hope && lake build)
+(cd formal/hot && lake build)
+(cd formal/wormhole && lake build)
+(cd formal/openaddr && lake build)
+```
+
+### 3. OpenJDK JOL 構造メモリ解析の実行
+
+```bash
+java --add-opens java.base/java.util=ALL-UNNAMED \
+     --add-opens java.base/java.lang=ALL-UNNAMED \
+     -cp target/benchmarks.jar io.github.maps.jol.JolMemoryAnalyzer \
+     --sizes 16,256,1024,16384,65536 --detail-size 1024
+```
+
+オプション：`--variants ...`, `--key-types INTEGER,STRING`, `--csv results/jol.csv`、および `-XX:+UseCompactObjectHeaders`（JDK 25 の JEP 519）。
+
+### 4. JMH レイテンシ・スループット & GC アロケーションベンチマーク
+
+```bash
+# 簡易スモーク実行（デフォルトで -prof gc 有効）
+java -cp target/benchmarks.jar io.github.maps.bench.BenchmarkRunner --quick
+
+# docs/benchmark.md 対応の 13 種フルスイート
+java -jar target/benchmarks.jar \
+     -p size=1024,65536 -p keyType=INTEGER,STRING \
+     -wi 2 -i 3 -f 1 -w 500ms -r 1s -prof gc
+
+# 大規模 L3→DRAM 境界検証（512k, 900k, 1M）
+java -jar target/benchmarks.jar LargeScaleBenchmark \
+     -p variant=JDK_HASH_MAP,SWISS_HASH_MAP,CUCKOO_090,CUCKOO_080 -p size=524288,900000,1048576 -prof gc
+
+# Vector API + 64B アライン MemorySegment SwissTable A/B/C 検証
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar VectorSwissBenchmark -prof gc
+
+# 2 階層 Map<String, Map<String, Object>> ベンチマーク（16k×4, 1k×64, 64×1k）
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar TwoLevelMapBenchmark -prof gc
+
+# 並行マップ（1/4/8 スレッド）ベンチマーク & JOL メモリ比較
+java --add-modules jdk.incubator.vector -cp target/benchmarks.jar io.github.maps.bench.ConcurrentOrderedMapBenchmark
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar ConcurrentOrderedMapBenchmark -t 8 -prof gc
+
+# 個別スイート・バリアント絞り込み実行
+java -jar target/benchmarks.jar MapAccessBenchmark \
+     -p variant=JDK_HASH_MAP,SWISS_HASH_MAP,ELASTIC_HASH_MAP,FUNNEL_HASH_MAP -prof gc
+```
+
+---
+
+## 新しい `Map` バリアントの追加手順
+
+1. （推奨）`formal/<name>/` 以下に Lean 4 形式モデルを作成し、不変条件や最適化の等価性を証明する。
+2. `src/main/java/io/github/maps/impl/<name>/` 以下に `java.util.Map<K, V>`（または `ConcurrentMap<K, V>`）を実装する。
+3. [`MapVariant`](src/main/java/io/github/maps/variant/MapVariant.java) に登録し、各 JMH ベンチマーククラスの `@Param` リストに追加する。
+4. `src/test/java/io/github/maps/impl/<name>/` にユニット／ファズテストを追加して `mvn clean package` を実行し、JOL および JMH `-prof gc` で計測する。
