@@ -1,5 +1,11 @@
 package io.github.maps.impl.hope;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -106,6 +112,17 @@ public final class HopeEncoder {
     /* ===================== Training (Single-Char & ALM) ===================== */
 
     public static HopeEncoder train(String[] keys, int count, Mode mode) {
+        return train(keys, count, mode, false);
+    }
+
+    /**
+     * Trains a HOPE encoder from {@code keys[0..count-1]}.
+     *
+     * @param universalAscii if {@code true}, seeds every ASCII byte {@code 2..127} with minimum
+     *                       weight 1 so future mutable insertions containing ASCII characters
+     *                       unseen in the training sample remain encodable.
+     */
+    public static HopeEncoder train(String[] keys, int count, Mode mode, boolean universalAscii) {
         boolean fastAscii = true;
         for (int i = 0; i < count; i++) {
             if (!isFastAscii(keys[i])) {
@@ -114,9 +131,45 @@ public final class HopeEncoder {
             }
         }
         if (mode == Mode.SINGLE_CHAR || count == 0) {
-            return trainSingleChar(keys, count, fastAscii);
+            return trainSingleChar(keys, count, fastAscii, universalAscii);
         }
-        return trainAlm(keys, count, fastAscii);
+        return trainAlm(keys, count, fastAscii, universalAscii);
+    }
+
+    /**
+     * Trains a HOPE encoder specifically on post-LCP leaf suffixes (sampling up to 4,096 keys,
+     * sorting them, and stripping per-block 32-key LCPs) so Hu-Tucker assigns its shortest bit
+     * codes to the suffix alphabet actually stored inside prefix-compressed leaves.
+     */
+    public static HopeEncoder trainSuffixes(String[] keys, int count, Mode mode, boolean universalAscii) {
+        if (count <= 2) {
+            return train(keys, count, mode, universalAscii);
+        }
+        int sampleLimit = Math.min(count, 4096);
+        int step = Math.max(1, count / sampleLimit);
+        String[] sample = new String[sampleLimit];
+        int sCount = 0;
+        for (int i = 0; i < count && sCount < sampleLimit; i += step) {
+            sample[sCount++] = keys[i];
+        }
+        Arrays.sort(sample, 0, sCount);
+
+        final int blockSize = 32;
+        String[] suffixes = new String[sCount];
+        for (int bStart = 0; bStart < sCount; bStart += blockSize) {
+            int bEnd = Math.min(sCount, bStart + blockSize);
+            String first = sample[bStart];
+            String last = sample[bEnd - 1];
+            int lim = Math.min(first.length(), last.length());
+            int lcp = 0;
+            while (lcp < lim && first.charAt(lcp) == last.charAt(lcp)) {
+                lcp++;
+            }
+            for (int i = bStart; i < bEnd; i++) {
+                suffixes[i] = sample[i].substring(lcp);
+            }
+        }
+        return train(suffixes, sCount, mode, universalAscii);
     }
 
     /**
@@ -484,9 +537,14 @@ public final class HopeEncoder {
         }
     }
 
-    private static HopeEncoder trainSingleChar(String[] keys, int count, boolean fastAscii) {
+    private static HopeEncoder trainSingleChar(String[] keys, int count, boolean fastAscii, boolean universalAscii) {
         long[] freq = new long[256];
         freq[END_SYM] = Math.max(1L, count);
+        if (universalAscii) {
+            for (int b = 2; b <= 0x7F; b++) {
+                freq[b] = 1L;
+            }
+        }
         int step = Math.max(1, count / 8192);
         for (int i = 0; i < count; i++) {
             String s = keys[i];
@@ -558,7 +616,7 @@ public final class HopeEncoder {
      * 3. Re-counts exact token frequencies via greedy tokenization on sampled keys, then runs
      *    Hu-Tucker to assign optimal order-preserving prefix-free bit codes.
      */
-    private static HopeEncoder trainAlm(String[] keys, int count, boolean fastAscii) {
+    private static HopeEncoder trainAlm(String[] keys, int count, boolean fastAscii, boolean universalAscii) {
         final int MAX_TOKEN_LEN = 16;
         final int MAX_SYMBOLS = 512;
         final int SAMPLE_LIMIT = Math.min(count, 4096);
@@ -567,6 +625,11 @@ public final class HopeEncoder {
         // Step 1: Collect active bytes across ALL keys (100% coverage guaranteed) + build byte samples
         boolean[] present = new boolean[256];
         present[END_SYM] = true;
+        if (universalAscii) {
+            for (int b = 2; b <= 0x7F; b++) {
+                present[b] = true;
+            }
+        }
         byte[][] samples = new byte[SAMPLE_LIMIT][];
         int sampleCount = 0;
         for (int i = 0; i < count; i++) {
@@ -1581,6 +1644,39 @@ public final class HopeEncoder {
     }
 
     /**
+     * Zero-allocation lossless decode of a HOPE-encoded byte slice directly into {@code dst[dstOff ..]},
+     * returning the number of decoded raw bytes written.
+     */
+    public int decodeBytesInto(byte[] encoded, int encOff, int encLen, byte[] dst, int dstOff) {
+        int[] nodes = this.decNodes;
+        byte[] arena = this.decTokenArena;
+        int[] tOff = this.decTokenOff;
+        short[] tLen = this.decTokenLen;
+
+        int outPos = dstOff;
+        int cur = 0;
+        for (int i = encOff, end = encOff + encLen; i < end; i++) {
+            int b = encoded[i] & 0xFF;
+            for (int bit = 7; bit >= 0; bit--) {
+                int next = nodes[(cur << 1) + ((b >>> bit) & 1)];
+                if (next < 0) {
+                    int tokIdx = ~next;
+                    int tl = tLen[tokIdx];
+                    if (tl < 0) {
+                        return outPos - dstOff;
+                    }
+                    System.arraycopy(arena, tOff[tokIdx], dst, outPos, tl);
+                    outPos += tl;
+                    cur = 0;
+                } else {
+                    cur = next;
+                }
+            }
+        }
+        return outPos - dstOff;
+    }
+
+    /**
      * Decodes a raw canonical prefix {@code prefArena[prefOff .. prefOff + prefLen)} concatenated
      * with a HOPE-encoded suffix {@code encoded[encOff .. encOff + encLen)} into a {@code String}.
      */
@@ -1687,5 +1783,133 @@ public final class HopeEncoder {
     /** Diagnostic summary of symbol count and dictionary size. */
     public int symbolCount() {
         return rankCodes.length;
+    }
+
+    /* ===================== Binary Serialization for On-Disk Persistence ===================== */
+
+    private static final int SERIAL_MAGIC = 0x484F5031; // "HOP1"
+    private static final int SERIAL_VERSION = 1;
+
+    /** Serializes this trained HOPE dictionary into a compact binary representation. */
+    public byte[] toBytes() {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            out.writeInt(SERIAL_MAGIC);
+            out.writeInt(SERIAL_VERSION);
+            out.writeByte(mode.ordinal());
+            out.writeBoolean(allFastAscii);
+            writeIntArray(out, singleCodes);
+            writeIntArray(out, almRootNode);
+            writeIntArray(out, almNodeChildOff);
+            writeIntArray(out, almNodeChildCnt);
+            writeIntArray(out, almNodeEscOff);
+            writeByteArray(out, almEdgeByte);
+            writeIntArray(out, almEdgeChild);
+            writeIntArray(out, almEscRank);
+            writeIntArray(out, rankCodes);
+            writeIntArray(out, decNodes);
+            writeByteArray(out, decTokenArena);
+            writeIntArray(out, decTokenOff);
+            writeShortArray(out, decTokenLen);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to serialize HopeEncoder", e);
+        }
+        return baos.toByteArray();
+    }
+
+    /** Deserializes a {@link HopeEncoder} previously produced by {@link #toBytes()}. */
+    public static HopeEncoder fromBytes(byte[] bytes) {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            int magic = in.readInt();
+            if (magic != SERIAL_MAGIC) {
+                throw new IllegalStateException(
+                        String.format("Invalid HopeEncoder magic: 0x%08x", magic));
+            }
+            int version = in.readInt();
+            if (version != SERIAL_VERSION) {
+                throw new IllegalStateException("Unsupported HopeEncoder version: " + version);
+            }
+            int modeOrd = in.readUnsignedByte();
+            Mode mode = Mode.values()[modeOrd];
+            boolean fastAscii = in.readBoolean();
+            int[] singleCodes = readIntArray(in);
+            int[] almRootNode = readIntArray(in);
+            int[] almNodeChildOff = readIntArray(in);
+            int[] almNodeChildCnt = readIntArray(in);
+            int[] almNodeEscOff = readIntArray(in);
+            byte[] almEdgeByte = readByteArray(in);
+            int[] almEdgeChild = readIntArray(in);
+            int[] almEscRank = readIntArray(in);
+            int[] rankCodes = readIntArray(in);
+            int[] decNodes = readIntArray(in);
+            byte[] decTokenArena = readByteArray(in);
+            int[] decTokenOff = readIntArray(in);
+            short[] decTokenLen = readShortArray(in);
+            return new HopeEncoder(mode, fastAscii, singleCodes,
+                    almRootNode, almNodeChildOff, almNodeChildCnt, almNodeEscOff,
+                    almEdgeByte, almEdgeChild, almEscRank, rankCodes,
+                    decNodes, decTokenArena, decTokenOff, decTokenLen);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to deserialize HopeEncoder", e);
+        }
+    }
+
+    private static void writeIntArray(DataOutputStream out, int[] a) throws IOException {
+        if (a == null) {
+            out.writeInt(-1);
+            return;
+        }
+        out.writeInt(a.length);
+        for (int v : a) {
+            out.writeInt(v);
+        }
+    }
+
+    private static int[] readIntArray(DataInputStream in) throws IOException {
+        int len = in.readInt();
+        if (len < 0) return null;
+        int[] a = new int[len];
+        for (int i = 0; i < len; i++) {
+            a[i] = in.readInt();
+        }
+        return a;
+    }
+
+    private static void writeShortArray(DataOutputStream out, short[] a) throws IOException {
+        if (a == null) {
+            out.writeInt(-1);
+            return;
+        }
+        out.writeInt(a.length);
+        for (short v : a) {
+            out.writeShort(v);
+        }
+    }
+
+    private static short[] readShortArray(DataInputStream in) throws IOException {
+        int len = in.readInt();
+        if (len < 0) return null;
+        short[] a = new short[len];
+        for (int i = 0; i < len; i++) {
+            a[i] = in.readShort();
+        }
+        return a;
+    }
+
+    private static void writeByteArray(DataOutputStream out, byte[] a) throws IOException {
+        if (a == null) {
+            out.writeInt(-1);
+            return;
+        }
+        out.writeInt(a.length);
+        out.write(a);
+    }
+
+    private static byte[] readByteArray(DataInputStream in) throws IOException {
+        int len = in.readInt();
+        if (len < 0) return null;
+        byte[] a = new byte[len];
+        in.readFully(a);
+        return a;
     }
 }

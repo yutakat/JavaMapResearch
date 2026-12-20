@@ -7,7 +7,7 @@ An experimental lab for formally modeling, optimizing, implementing, and benchma
 Every non-JDK structure follows a **formal-first pipeline**:
 1. **Lean 4 formal model** — prove core invariants, bit-level encodings, and algebraic/SWAR optimizations with zero `sorry`s and standard axioms only.
 2. **Java 25 implementation & tuning** — translate verified designs into flat, cache-conscious, `VarHandle` SWAR / BMI2 (`Long.compress`) zero-allocation hot paths.
-3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**122 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
+3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**190 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
 
 > - **Full 13-way benchmark & JOL results (incl. 512k/900k/1M L3→DRAM crossover)**: [`docs/benchmark.md`](docs/benchmark.md)
 > - **Design log, optimization history & negative-result experiments**: [`docs/experiments.md`](docs/experiments.md)
@@ -15,6 +15,7 @@ Every non-JDK structure follows a **formal-first pipeline**:
 > - **Long-text prefix compression benchmark (`UUID`, `SFDC_ID18`, `URL`)**: [`docs/long-text-benchmark.md`](docs/long-text-benchmark.md)
 > - **Two-level map benchmark (`Map<String, Map<String, Object>>`)**: [`docs/two-level-benchmark.md`](docs/two-level-benchmark.md)
 > - **Concurrent maps benchmark (`ConcurrentSwissHashMap`, `ConcurrentArtOlcMap` & `ArenaConcurrentArtOlcMap` vs. `ConcurrentHashMap` & `ConcurrentSkipListMap`)**: [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)
+> - **On-disk ordered maps benchmark (`BPlusTreeDiskMap`, `RoartDiskMap`, `HybridArtDiskMap` & `LsmDiskMap` + HOPE/Suffix-HOPE URL study)**: [`docs/disk-benchmark.md`](docs/disk-benchmark.md)
 
 ---
 
@@ -48,6 +49,10 @@ All 13 variants are registered in [`MapVariant`](src/main/java/io/github/maps/va
 | **`SWISS_HASH_MAP`** | Unordered | Kulukundis, *SwissTable* (`absl::flat_hash_map`, CppCon 2017) | [`formal/openaddr/OpenAddr/Swiss.lean`](formal/openaddr/OpenAddr/Swiss.lean) | [`impl/openaddr/SwissHashMap.java`](src/main/java/io/github/maps/impl/openaddr/SwissHashMap.java) |
 | `ConcurrentSwissHashMap<K, V>` *(concurrent)* | Unordered | Optimistic-Read Concurrent SwissTable (co-located 16 B `ctrl64`+`verLock64`, zero-`verLock` `getMiss`, cooperative 64-group resize) | [`formal/concswiss/`](formal/concswiss/) | [`impl/openaddr/ConcurrentSwissHashMap.java`](src/main/java/io/github/maps/impl/openaddr/ConcurrentSwissHashMap.java) |
 | **`CUCKOO_HASH_MAP`** | Unordered | Dietzfelbinger & Weidling (2007); 8-slot 2-choice Cuckoo (Reordering) | [`formal/openaddr/OpenAddr/Cuckoo.lean`](formal/openaddr/OpenAddr/Cuckoo.lean) | [`impl/openaddr/CuckooHashMap.java`](src/main/java/io/github/maps/impl/openaddr/CuckooHashMap.java) |
+| `BPlusTreeDiskMap<K, V>` *(on-disk)* | Ordered | Standard On-Disk B+-Tree (4 KiB slotted pages, Clock `BufferPool`, `FileChannel` & FFM `MmapPageStore`, free-page reuse, `DiskMap`/`Codec`) | [`formal/bptree/`](formal/bptree/) | [`impl/bptree/BPlusTreeDiskMap.java`](src/main/java/io/github/maps/impl/bptree/BPlusTreeDiskMap.java) |
+| `RoartDiskMap<K, V>` *(on-disk)* | Ordered | Ma et al., *ROART* (USENIX ATC 2021; paged-slab `Node4/16/48/256` with full prefix compression + 64-entry SWAR-fingerprinted `LeafArray` pages + compact `SingleLeaf`, `FileChannel`/`Mmap`) | [`formal/roart/`](formal/roart/) | [`impl/roart/RoartDiskMap.java`](src/main/java/io/github/maps/impl/roart/RoartDiskMap.java) |
+| `HybridArtDiskMap<K, V>` *(on-disk)* | Ordered | Hybrid Disk-ART / On-Disk ArtWormhole (paged-slab Anchor ART with 256-bit O(1) predecessor bitmaps + 4 KiB per-leaf LCP prefix-compressed doubly-linked sorted leaves + optional suffix-only HOPE compression) | [`formal/hybridart/`](formal/hybridart/) | [`impl/hybridart/HybridArtDiskMap.java`](src/main/java/io/github/maps/impl/hybridart/HybridArtDiskMap.java) |
+| `LsmDiskMap<K, V>` *(on-disk)* | Ordered | Single-file paged Leveled On-Disk LSM-Tree (MemTable + ~98%-full raw LCP L0/L1 SSTables + radix-accelerated fence index + per-SSTable Bloom filters + automatic `SUFFIX_HOPE_ALM`/`SC` bottom archive `L_max`) | [`formal/lsm/`](formal/lsm/) | [`impl/lsm/LsmDiskMap.java`](src/main/java/io/github/maps/impl/lsm/LsmDiskMap.java) |
 
 ---
 
@@ -69,6 +74,7 @@ All 13 variants are registered in [`MapVariant`](src/main/java/io/github/maps/va
 | **`HOT_MAP`** *(ord)* | 13.20 / 14.94 B | 153.8 / 214.2 ns | 159.3 / 275.6 ns | 152.3 / 151.5 µs | 0 / 12.9 B/op | 22.26 ms (5.61 MB) |
 | `JDK_TREE_MAP` *(ord)* | 40.00 / 40.00 B | 315.9 / 491.7 ns | 363.8 / 141.6 ns | 1,482.8 / 1,492.7 µs | 40 B/op | 23.36 ms (2.62 MB) |
 
+- **On-disk ordered stores (`BPlusTreeDiskMap`, `RoartDiskMap`, `HybridArtDiskMap`, `LsmDiskMap`)**: Shared single-file paged storage layer (`FileChannel` + Java 25 FFM chunked `MmapPageStore` + Clock `BufferPool`, all 4 formally verified in `formal/{bptree,roart,hybridart,lsm}/`). On `65,536` 125-byte `URL`s (`4 KiB` pages, `MMAP`), **`HybridArtDiskMap`** compresses disk footprint **4.0× (`51.6 B/ent`)** raw and **5.9× (`35.1 B/ent`)** with suffix-only HOPE ALM vs. `BPlusTreeDiskMap` (`208.7 B/ent`), while **`LsmDiskMap`** (~98%-full raw L0/L1 + auto-trained `SUFFIX_HOPE_ALM` bottom archive `L_max` + 10-bit Bloom filters) sets the all-time on-disk density floor at **`24.6 B/ent` (`394` pages, `1.54 MB` — 8.47× smaller than B+-Tree)**, accelerates `getMiss` **3.3×–5.3× (`277–285 ns`, `0.002 B/op`)** via Bloom filtering, and beats `HybridArtDiskMap` on `64p` evicting `getHit` (`1,089–1,254 ns` vs `1,276–1,495 ns`). See [`docs/disk-benchmark.md`](docs/disk-benchmark.md).
 - **Concurrent unordered map beating `ConcurrentHashMap` at 2.4× less memory & `8` heap objects (`ConcurrentSwissHashMap`)**: Formally verified (`formal/concswiss/`, 10/10 Lake jobs, 0 `sorry`s) optimistic-read 8-slot SWAR SwissTable with co-located 16-byte `ctrl64`+`verLock64`, zero-`verLock` `getMiss`, C2-inlined Probe-0 `put`/`remove`, and cooperative 64-group stride resizing. Uses **`20.00 B/ent`** in just **`8` heap objects** at `65k` (vs `ConcurrentHashMap`'s `48.00 B/ent` / `65,538` objs — **8,192× fewer objs**, and **`8` vs `1,048,578` objs at `1M`**!), eliminates **100% of churn GC allocation (`0.001 B/op` vs `32 B/op`)**, scans **2.1× faster** (`561–588 µs` vs `1,173–1,234 µs`), and **beats `ConcurrentHashMap` at 8 threads** on `65k` `INT` `getHit` (`145.3` vs `136.4`), `getMiss` (**`204.3` vs `172.4 ops/µs`**), `readHeavy95` (`127.0` vs `119.5` `INT`; `76.0` vs `75.4` `STR`), `churnRemoveReinsert` (`22.6` vs `20.1`), and `1M` `readHeavy95` (**`61.7` vs `45.1` — 1.37× faster**) + `1M` `STR` `getMiss` (`63.2` vs `59.1`). See [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md).
 - **Concurrent ordered maps beating `ConcurrentSkipListMap` by 4×–11× in throughput AND beating both `ConcurrentSkipListMap` and `ConcurrentHashMap` in heap footprint**: Formally verified ART-OLC (`formal/artolc/`, 12/12 Lake jobs, 0 `sorry`s). At 8 threads (`N = 65,536`), **`ConcurrentArtOlcMap`** reaches **`54.9 / 18.8 / 11.5 ops/µs`** `getHit`, **`65.9 / 60.3 / 10.8 ops/µs`** `getMiss`, **`48.8 / 14.8 / 9.5 ops/µs`** `putUpdate100` (`INTEGER`/`STRING`/`URL` — **4.0×–10.7× faster than `ConcurrentSkipListMap`**, reaching **83% of `ConcurrentHashMap`** on `INTEGER` updates!), and **`10.1 / 4.7 / 1.9 ops/µs`** on 100% structural churn. Arena-packed **`ArenaConcurrentArtOlcMap`** shrinks structural memory to **`28.5–33.1 B/ent`** in only **`160–182` heap objects** (**~550–615× fewer objects** and **8–21% smaller** than `ConcurrentSkipListMap`'s `36.0–37.8 B/ent` / `~99k` objs, and **31–41% smaller** than `ConcurrentHashMap`'s `48.0 B/ent`), beats object-graph ART-OLC on 8T `STRING` hits (`21.5 ops/µs`) and `STRING`/`URL` updates (`16.0 / 10.5 ops/µs`), and cuts 100% structural churn GC allocation to **`~0.01–0.03 B/op`** (vs `60 B/op` SkipList). See [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md).
 - **2-level maps (14-way study): `SwissCsrTwoLevelMap<V>` (`75–109 ns` hits, `0.039–0.479 µs` scans), `HopeCsrTwoLevelMap<V>` (`5.1×` smaller heap), & `TwoLevelArenaArtMap<V>` (mutable `~3×` smaller)**: Across `16,384×4` / `1,024×64` / `64×1,024` (`65k` entries), adding flat global 87.5%-load SWAR Swiss indices (`SwissCsrTwoLevelMap`) accelerates CSR lookups **3.4×–4.2×** (**`109 / 81 / 75 ns`** `SWISS_CSR_STRING`, `231–249 ns` `SWISS_CSR_RAW` in `12–14` objs), cuts `HOPE_ALM` misses **2×–6×** (`41–117 ns` `missK1`, zero HOPE encoding on miss), and sets **all-time `iterateSubMap` records (`0.039 / 0.074 / 0.479 µs`, `0 B/op` — up to 33.5× faster than `HashMap<HashMap>`)**; **`HOPE_CSR_ALM`** sets the all-time memory floor at **`33.5 / 30.9 / 30.7 B/ent` total (`17.5 / 14.9 / 14.7 B/ent` no-val, `39` objs — 5.1× smaller total / 8.8× no-val than `HashMap<HashMap>`)**; and mutable **`TwoLevelArenaArtMap<V>`** delivers **`56.1 / 42.6 / 41.8 B/ent`** (`113–173` objs). See [`docs/two-level-benchmark.md`](docs/two-level-benchmark.md).
@@ -91,6 +97,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 ├── docs/
 │   ├── benchmark.md                # Full current 13-way JOL + JMH (-prof gc) benchmark results (16..1M)
 │   ├── concurrent-benchmark.md     # ConcurrentSwissHashMap, ART-OLC & Arena ART-OLC vs. ConcurrentHashMap & ConcurrentSkipListMap (1/4/8T, 65k/1M)
+│   ├── disk-benchmark.md           # On-disk B+-Tree, ROART, Hybrid Disk-ART & Leveled LSM-Tree benchmark (footprint, FileChannel vs. FFM Mmap, HOPE/Suffix-HOPE URL study)
 │   ├── experiments.md              # Engineering log, before/after optimizations, ART/ArenaART, ART-OLC, ConcurrentSwiss, Wormhole/ArtWormhole, Funnel MetaTrieHT & Vector/Cuckoo studies
 │   ├── fill-factor-experiment.md   # Elastic vs. Funnel fill-factor sweep (0.90 vs. 0.80 vs. 0.75)
 │   ├── long-text-benchmark.md      # Prefix compression study on UUID, SFDC_ID18, and URL keys
@@ -99,19 +106,28 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 │   ├── art/                        # Lean 4 model for Adaptive Radix Tree (Node4/16/48/256, optimistic prefix8, collapse)
 │   ├── artolc/                     # Lean 4 model for Concurrent ART-OLC (VersionLock, LockCoupling, LeafProtocol, ArenaReuse)
 │   ├── artwormhole/                # Lean 4 model for ArtWormhole (Anchor ART floorAnchor + LeafPartition split/merge)
+│   ├── bptree/                     # Lean 4 model for On-Disk B+-Tree (order-preserving Int32 codec, routing, split/borrow/merge/collapse, PagePool free-list conservation)
 │   ├── concswiss/                  # Lean 4 model for ConcurrentSwissHashMap (GroupLock, ProbeOrder, Migration)
 │   ├── hope/                       # Lean 4 model for HOPE (OPCodebook, Single-Char, byte padding, ALM Theorem 1)
 │   ├── hot/                        # Lean 4 model for Height Optimized Trie (PEXT, SWAR, SPK-direct split)
+│   ├── hybridart/                  # Lean 4 model for Hybrid On-Disk ART (PrefixLeaf LCP + suffix-HOPE compression, shrinkPrefix, Anchor-ART floorLeaf routing & merge)
+│   ├── lsm/                        # Lean 4 model for Leveled On-Disk LSM-Tree (shadow-override levels, mergeRuns, bottom tombstone reclamation, Bloom filter zero-false-negatives)
+│   ├── roart/                      # Lean 4 model for On-Disk ROART (SWAR fingerprint matcher, lookup equivalence, LeafArray split, prefix split, subtree pruning)
 │   ├── wormhole/                   # Lean 4 model for Wormhole (Bitmap256, Prefix16, incremental split/merge)
 │   └── openaddr/                   # Lean 4 model for Elastic, Funnel, SwissTable, and Bucketed Cuckoo
 ├── src/main/java/io/github/maps/
-│   ├── bench/                      # JMH suites (Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, TwoLevel, ConcurrentOrdered)
+│   ├── bench/                      # JMH suites (Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, TwoLevel, ConcurrentOrdered, DiskBPlusTree, DiskUrlHope)
 │   ├── dataset/                    # Deterministic KeyType / Dataset generators (INT, STR, UUID, SFDC_ID18, URL)
+│   ├── disk/                       # Shared on-disk storage layer (DiskMap, OrderedByteStore, Codec/Codecs, HopeStringCodec, PageStore, FileChannel/Mmap/InMemoryPageStore, BufferPool, SlottedPage, SlabPage, DiskMapVariant)
 │   ├── impl/
 │   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper
+│   │   ├── bptree/                 # BPlusTreeEngine, BPlusTreeDiskMap, BPlusTreeConfig
 │   │   ├── csr/                    # SwissCsrStringMap (1-level), CsrTwoLevelMap, HopeCsrTwoLevelMap, SwissCsrTwoLevelMap, RadixCsrTwoLevelMap
 │   │   ├── hope/                   # HopeEncoder (Single-Char & ALM), HopeImmutableArtMap
 │   │   ├── hot/                    # HotMap, HotNode, KeyEncoder
+│   │   ├── hybridart/              # HybridArtEngine, HybridArtDiskMap, HybridArtConfig, PrefixLeafPage
+│   │   ├── lsm/                    # LsmEngine, LsmDiskMap, LsmConfig, SstTable, SstBuilder, SstDataPage, SstFenceIndex, LsmBloomFilter
+│   │   ├── roart/                  # RoartEngine, RoartDiskMap, RoartConfig, RoartSlabPage, RoartLeafArrayPage
 │   │   ├── wormhole/               # WormholeMap, WormholeMetaTrie, ArenaWormholeMap, ArenaWormholeTrie, ArtWormholeMap, ArtWormholeIndex, WormholeKeyEncoder
 │   │   └── openaddr/               # ElasticHashMap, FunnelHashMap, SwissHashMap, ConcurrentSwissHashMap, CuckooHashMap, ByteVector/VectorSwissHashMap
 │   ├── jol/                        # JolMemoryAnalyzer
@@ -129,19 +145,23 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 mvn clean package
 ```
 
-Runs all 122 JUnit 5 contract, fuzz, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
+Runs all 190 JUnit 5 contract, fuzz, persistence/reopen, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
 
 ### 2. Verify Lean 4 Formal Models (Lean `v4.36.0`)
 
-All eight models build cleanly with **0 errors, 0 warnings, 0 `sorry`s**, using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`):
+All twelve models build cleanly with **0 errors, 0 warnings, 0 `sorry`s**, using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`):
 
 ```bash
 (cd formal/art && lake build)
 (cd formal/artolc && lake build)
 (cd formal/artwormhole && lake build)
+(cd formal/bptree && lake build)
 (cd formal/concswiss && lake build)
 (cd formal/hope && lake build)
 (cd formal/hot && lake build)
+(cd formal/hybridart && lake build)
+(cd formal/lsm && lake build)
+(cd formal/roart && lake build)
 (cd formal/wormhole && lake build)
 (cd formal/openaddr && lake build)
 ```
@@ -181,6 +201,12 @@ java --add-modules jdk.incubator.vector -jar target/benchmarks.jar TwoLevelMapBe
 # Concurrent ordered map benchmark (1/4/8 threads) & JOL memory comparison
 java --add-modules jdk.incubator.vector -cp target/benchmarks.jar io.github.maps.bench.ConcurrentOrderedMapBenchmark
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar ConcurrentOrderedMapBenchmark -t 8 -prof gc
+
+# On-disk B+-Tree vs. ROART vs. Hybrid Disk-ART vs. LSM-Tree benchmark (FileChannel vs. FFM Mmap, warm vs. evicting BufferPool)
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar DiskBPlusTreeBenchmark -prof gc
+
+# URL key compression benchmark (B+-Tree / ROART / Hybrid Disk-ART / LSM-Tree × Raw UTF-8 / HOPE / Suffix-HOPE)
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar DiskUrlHopeBenchmark -prof gc
 
 # Single suite or variant filter
 java -jar target/benchmarks.jar MapAccessBenchmark \

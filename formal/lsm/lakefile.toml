@@ -1,0 +1,5 @@
+name = "lsm"
+defaultTargets = ["Lsm"]
+
+[[lean_lib]]
+name = "Lsm"

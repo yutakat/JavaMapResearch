@@ -1,0 +1,5 @@
+name = "hybridart"
+defaultTargets = ["HybridArt"]
+
+[[lean_lib]]
+name = "HybridArt"
