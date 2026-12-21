@@ -1049,6 +1049,23 @@ public final class StringArenaArtMap<V> extends AbstractMap<String, V> {
             collectHopeStats(root, byteFreqs, null, null, null, false);
             return HopeEncoder.trainSingleCharFromHistogram(byteFreqs, allFastAscii);
         }
+        if (mode == HopeEncoder.Mode.OPT_HOPE || mode == HopeEncoder.Mode.OPT_HOPE_12) {
+            int maxSampleBytes = (mode == HopeEncoder.Mode.OPT_HOPE_12) ? (128 * 1024) : (64 * 1024);
+            int step = Math.max(1, size / 2048);
+            byte[][] samples = new byte[Math.min(size, 4096)][];
+            int[] state = new int[]{0, 0, 0}; // [seen, sampleCount, sampleBytes]
+            forEachRawBytes((raw, rawLen, val) -> {
+                for (int i = 0; i < rawLen; i++) {
+                    byteFreqs[raw[i] & 0xFF]++;
+                }
+                int idx = state[0]++;
+                if (idx % step == 0 && state[1] < samples.length && state[2] < maxSampleBytes) {
+                    samples[state[1]++] = java.util.Arrays.copyOf(raw, rawLen);
+                    state[2] += rawLen;
+                }
+            });
+            return HopeEncoder.trainOptHopeFromSamples(samples, state[1], byteFreqs, allFastAscii, mode);
+        }
         java.util.ArrayList<HopeEncoder.SeedPrefix> seeds = new java.util.ArrayList<>(128);
         int sufCap = Math.min(size, 2048);
         byte[][] sufSamples = new byte[sufCap][];

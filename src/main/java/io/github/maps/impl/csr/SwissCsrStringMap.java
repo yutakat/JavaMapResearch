@@ -1,6 +1,8 @@
 package io.github.maps.impl.csr;
 
 import io.github.maps.impl.art.StringArenaArtMap;
+import io.github.maps.impl.fsst.Fsst12Encoder;
+import io.github.maps.impl.fsst.FsstEncoder;
 import io.github.maps.impl.hope.HopeEncoder;
 
 import java.lang.invoke.MethodHandles;
@@ -46,7 +48,18 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         PACKED_RAW,
         HOPE_ALM,
         BLOCK_PREFIX_RAW,
-        BLOCK_PREFIX_SC
+        BLOCK_PREFIX_SC,
+        FSST,
+        FSST12,
+        BLOCK_PREFIX_FSST,
+        BLOCK_PREFIX_FSST12,
+        OPT_FSST,
+        OPT_FSST12,
+        BLOCK_PREFIX_OPT_FSST,
+        BLOCK_PREFIX_OPT_FSST12,
+        OPT_HOPE,
+        OPT_HOPE_12,
+        BLOCK_PREFIX_OPT_HOPE
     }
 
     private static final VarHandle LONG_LE =
@@ -77,14 +90,18 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
     private final byte[] blockPrefArena;
     private final int[] blockPrefOff;
 
-    // Optional HOPE encoder (HOPE_ALM & BLOCK_PREFIX_SC)
+    // Optional codecs (HOPE or lightweight FSST8/FSST12 decoders — encoder hash tables dropped after build!)
     private final HopeEncoder encoder;
+    private final FsstEncoder.Decoder fsst8Decoder;
+    private final Fsst12Encoder.Decoder fsst12Decoder;
 
     private SwissCsrStringMap(Mode mode, boolean allFastAscii, int size, int numGroups,
                               byte[] ctrl, int[] idx, Object[] values,
                               byte[] dataArena, int[] dataOff,
                               byte[] blockPrefArena, int[] blockPrefOff,
-                              HopeEncoder encoder) {
+                              HopeEncoder encoder,
+                              FsstEncoder.Decoder fsst8Decoder,
+                              Fsst12Encoder.Decoder fsst12Decoder) {
         this.mode = mode;
         this.allFastAscii = allFastAscii;
         this.size = size;
@@ -97,6 +114,8 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         this.blockPrefArena = blockPrefArena;
         this.blockPrefOff = blockPrefOff;
         this.encoder = encoder;
+        this.fsst8Decoder = fsst8Decoder;
+        this.fsst12Decoder = fsst12Decoder;
     }
 
     public Mode mode() {
@@ -125,13 +144,24 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         return switch (mode) {
             case PACKED_RAW -> freezePackedRaw(art, n, fastAscii);
             case HOPE_ALM -> freezeHopeAlm(art, n, fastAscii);
-            case BLOCK_PREFIX_RAW -> freezeBlockPrefix(art, n, fastAscii, false);
-            case BLOCK_PREFIX_SC -> freezeBlockPrefix(art, n, fastAscii, true);
+            case BLOCK_PREFIX_RAW -> freezeBlockPrefix(art, n, fastAscii, Mode.BLOCK_PREFIX_RAW);
+            case BLOCK_PREFIX_SC -> freezeBlockPrefix(art, n, fastAscii, Mode.BLOCK_PREFIX_SC);
+            case FSST -> freezeFsst(art, n, fastAscii, Mode.FSST, false, false);
+            case FSST12 -> freezeFsst(art, n, fastAscii, Mode.FSST12, true, false);
+            case BLOCK_PREFIX_FSST -> freezeBlockPrefix(art, n, fastAscii, Mode.BLOCK_PREFIX_FSST);
+            case BLOCK_PREFIX_FSST12 -> freezeBlockPrefix(art, n, fastAscii, Mode.BLOCK_PREFIX_FSST12);
+            case OPT_FSST -> freezeFsst(art, n, fastAscii, Mode.OPT_FSST, false, true);
+            case OPT_FSST12 -> freezeFsst(art, n, fastAscii, Mode.OPT_FSST12, true, true);
+            case BLOCK_PREFIX_OPT_FSST -> freezeBlockPrefix(art, n, fastAscii, Mode.BLOCK_PREFIX_OPT_FSST);
+            case BLOCK_PREFIX_OPT_FSST12 -> freezeBlockPrefix(art, n, fastAscii, Mode.BLOCK_PREFIX_OPT_FSST12);
+            case OPT_HOPE -> freezeOptHope(art, n, fastAscii, Mode.OPT_HOPE, HopeEncoder.Mode.OPT_HOPE);
+            case OPT_HOPE_12 -> freezeOptHope(art, n, fastAscii, Mode.OPT_HOPE_12, HopeEncoder.Mode.OPT_HOPE_12);
+            case BLOCK_PREFIX_OPT_HOPE -> freezeBlockPrefix(art, n, fastAscii, Mode.BLOCK_PREFIX_OPT_HOPE);
         };
     }
 
     private static <V> SwissCsrStringMap<V> empty(Mode mode) {
-        return new SwissCsrStringMap<>(mode, true, 0, 0, null, null, null, null, null, null, null, null);
+        return new SwissCsrStringMap<>(mode, true, 0, 0, null, null, null, null, null, null, null, null, null, null);
     }
 
     private static <V> SwissCsrStringMap<V> freezePackedRaw(StringArenaArtMap<V> art, int n, boolean fastAscii) {
@@ -152,7 +182,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         });
         dataOff[n] = data.pos;
         return new SwissCsrStringMap<>(Mode.PACKED_RAW, fastAscii, n, numGroups,
-                ctrl, idx, values, data.toExactArray(), dataOff, null, null, null);
+                ctrl, idx, values, data.toExactArray(), dataOff, null, null, null, null, null);
     }
 
     private static <V> SwissCsrStringMap<V> freezeHopeAlm(StringArenaArtMap<V> art, int n, boolean fastAscii) {
@@ -185,11 +215,165 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         });
         dataOff[n] = data.pos;
         return new SwissCsrStringMap<>(Mode.HOPE_ALM, fastAscii, n, numGroups,
-                ctrl, idx, values, data.toExactArray(), dataOff, null, null, enc);
+                ctrl, idx, values, data.toExactArray(), dataOff, null, null, enc, null, null);
+    }
+
+    private static <V> SwissCsrStringMap<V> freezeOptHope(StringArenaArtMap<V> art, int n,
+                                                          boolean fastAscii, Mode targetMode,
+                                                          HopeEncoder.Mode hopeMode) {
+        int numGroups = computeNumGroups(n);
+        byte[] ctrl = allocCtrl(numGroups);
+        int[] idx = new int[numGroups << 3];
+        Object[] values = new Object[n];
+        int[] rawOff = new int[n + 1];
+        ByteArenaBuilder rawArena = new ByteArenaBuilder(Math.max(256, n * 16));
+        int[] cursor = {0};
+
+        art.forEachRawBytes((raw, rawLen, val) -> {
+            int entryIdx = cursor[0]++;
+            values[entryIdx] = val;
+            rawOff[entryIdx] = rawArena.pos;
+            rawArena.append(raw, 0, rawLen);
+            insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, rawLen), entryIdx);
+        });
+        rawOff[n] = rawArena.pos;
+
+        return encodeArenaOptHope(targetMode, hopeMode, fastAscii, n, numGroups,
+                ctrl, idx, values, null, null, rawArena.buf, rawArena.pos, rawOff);
+    }
+
+    private static <V> SwissCsrStringMap<V> encodeArenaOptHope(
+            Mode targetMode, HopeEncoder.Mode hopeMode, boolean fastAscii, int n, int numGroups,
+            byte[] ctrl, int[] idx, Object[] values,
+            byte[] prefExact, int[] blockPrefOff,
+            byte[] rawBuf, int rawTotalLen, int[] rawOff) {
+        long[] exactFreqs = new long[256];
+        exactFreqs[0] = Math.max(1L, n);
+        for (int i = 0; i < rawTotalLen; i++) {
+            exactFreqs[rawBuf[i] & 0xFF]++;
+        }
+        int maxSampleBytes = (hopeMode == HopeEncoder.Mode.OPT_HOPE_12) ? (128 * 1024) : (64 * 1024);
+        int step = Math.max(1, n / 2048);
+        byte[][] sample = new byte[Math.min(n, 4096)][];
+        int sc = 0;
+        int sBytes = 0;
+        for (int i = 0; i < n && sc < sample.length && sBytes < maxSampleBytes; i += step) {
+            int off = rawOff[i];
+            int len = rawOff[i + 1] - off;
+            sample[sc++] = Arrays.copyOfRange(rawBuf, off, off + len);
+            sBytes += len;
+        }
+        HopeEncoder enc = HopeEncoder.trainOptHopeFromSamples(sample, sc, exactFreqs, fastAscii, hopeMode);
+
+        int[] encOff = new int[n + 1];
+        ByteArenaBuilder encArena = new ByteArenaBuilder(Math.max(128, (rawTotalLen >>> 1) + 64));
+        byte[] tmp = new byte[512];
+        for (int i = 0; i < n; i++) {
+            int sOff = rawOff[i];
+            int sLen = rawOff[i + 1] - sOff;
+            int needed = sLen * 4 + 32;
+            if (needed > tmp.length) tmp = new byte[needed];
+            int eLen = enc.encodeBytes(rawBuf, sOff, sLen, tmp);
+            if (eLen < 0) {
+                throw new IllegalStateException("Key rejected by OptHOPE encoder");
+            }
+            encOff[i] = encArena.pos;
+            encArena.append(tmp, 0, eLen);
+        }
+        encOff[n] = encArena.pos;
+        return new SwissCsrStringMap<>(targetMode, fastAscii, n, numGroups,
+                ctrl, idx, values, encArena.toExactArray(), encOff,
+                prefExact, blockPrefOff, enc, null, null);
+    }
+
+    private static <V> SwissCsrStringMap<V> freezeFsst(StringArenaArtMap<V> art, int n,
+                                                       boolean fastAscii, Mode targetMode,
+                                                       boolean use12Bit, boolean optimal) {
+        int numGroups = computeNumGroups(n);
+        byte[] ctrl = allocCtrl(numGroups);
+        int[] idx = new int[numGroups << 3];
+        Object[] values = new Object[n];
+        int[] rawOff = new int[n + 1];
+        ByteArenaBuilder rawArena = new ByteArenaBuilder(Math.max(256, n * 16));
+        int[] cursor = {0};
+
+        art.forEachRawBytes((raw, rawLen, val) -> {
+            int entryIdx = cursor[0]++;
+            values[entryIdx] = val;
+            rawOff[entryIdx] = rawArena.pos;
+            rawArena.append(raw, 0, rawLen);
+            insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, rawLen), entryIdx);
+        });
+        rawOff[n] = rawArena.pos;
+
+        return encodeArenaFsst(targetMode, fastAscii, n, numGroups,
+                ctrl, idx, values, null, null, rawArena.buf, rawOff, use12Bit, optimal);
+    }
+
+    private static <V> SwissCsrStringMap<V> encodeArenaFsst(
+            Mode targetMode, boolean fastAscii, int n, int numGroups,
+            byte[] ctrl, int[] idx, Object[] values,
+            byte[] prefExact, int[] blockPrefOff,
+            byte[] rawBuf, int[] rawOff, boolean use12Bit, boolean optimal) {
+        int maxSampleBytes = use12Bit ? (optimal ? 192 * 1024 : 96 * 1024) : (optimal ? 96 * 1024 : 64 * 1024);
+        int step = Math.max(1, n / 2048);
+        byte[][] sample = new byte[Math.min(n, 4096)][];
+        int sc = 0;
+        int sBytes = 0;
+        for (int i = 0; i < n && sc < sample.length && sBytes < maxSampleBytes; i += step) {
+            int off = rawOff[i];
+            int len = rawOff[i + 1] - off;
+            sample[sc++] = Arrays.copyOfRange(rawBuf, off, off + len);
+            sBytes += len;
+        }
+        int[] encOff = new int[n + 1];
+        ByteArenaBuilder encArena = new ByteArenaBuilder(Math.max(128, (rawOff[n] >>> 1) + 64));
+        byte[] tmp = new byte[512];
+        FsstEncoder.DpScratch dpScratch = optimal ? new FsstEncoder.DpScratch() : null;
+
+        if (!use12Bit) {
+            FsstEncoder fsst = optimal
+                    ? FsstEncoder.trainOptFromSamples(sample, sc)
+                    : FsstEncoder.trainFromSamples(sample, sc);
+            for (int i = 0; i < n; i++) {
+                int sOff = rawOff[i];
+                int sLen = rawOff[i + 1] - sOff;
+                int needed = sLen * 2 + 16;
+                if (needed > tmp.length) tmp = new byte[needed];
+                int eLen = optimal
+                        ? fsst.encodeOptimalInto(rawBuf, sOff, sLen, tmp, 0, dpScratch)
+                        : fsst.encodeInto(rawBuf, sOff, sLen, tmp, 0);
+                encOff[i] = encArena.pos;
+                encArena.append(tmp, 0, eLen);
+            }
+            encOff[n] = encArena.pos;
+            return new SwissCsrStringMap<>(targetMode, fastAscii, n, numGroups,
+                    ctrl, idx, values, encArena.toExactArray(), encOff,
+                    prefExact, blockPrefOff, null, fsst.decoder(), null);
+        } else {
+            Fsst12Encoder fsst12 = optimal
+                    ? Fsst12Encoder.trainOptFromSamples(sample, sc)
+                    : Fsst12Encoder.trainFromSamples(sample, sc);
+            for (int i = 0; i < n; i++) {
+                int sOff = rawOff[i];
+                int sLen = rawOff[i + 1] - sOff;
+                int needed = (sLen * 3) / 2 + 16;
+                if (needed > tmp.length) tmp = new byte[needed];
+                int eLen = optimal
+                        ? fsst12.encodeOptimalInto(rawBuf, sOff, sLen, tmp, 0, dpScratch)
+                        : fsst12.encodeInto(rawBuf, sOff, sLen, tmp, 0);
+                encOff[i] = encArena.pos;
+                encArena.append(tmp, 0, eLen);
+            }
+            encOff[n] = encArena.pos;
+            return new SwissCsrStringMap<>(targetMode, fastAscii, n, numGroups,
+                    ctrl, idx, values, encArena.toExactArray(), encOff,
+                    prefExact, blockPrefOff, null, null, fsst12.decoder());
+        }
     }
 
     private static <V> SwissCsrStringMap<V> freezeBlockPrefix(StringArenaArtMap<V> art, int n,
-                                                              boolean fastAscii, boolean encodeSuffixSc) {
+                                                              boolean fastAscii, Mode targetMode) {
         int numGroups = computeNumGroups(n);
         byte[] ctrl = allocCtrl(numGroups);
         int[] idx = new int[numGroups << 3];
@@ -235,14 +419,24 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         rawSufOff[n] = rawSufArena.pos;
 
         byte[] prefExact = prefArena.toExactArray();
-        if (!encodeSuffixSc) {
+        if (targetMode == Mode.BLOCK_PREFIX_RAW) {
             return new SwissCsrStringMap<>(Mode.BLOCK_PREFIX_RAW, fastAscii, n, numGroups,
                     ctrl, idx, values, rawSufArena.toExactArray(), rawSufOff,
-                    prefExact, blockPrefOff, null);
+                    prefExact, blockPrefOff, null, null, null);
         }
-
-        return encodeBlockSuffixesSingleChar(n, fastAscii, numGroups, ctrl, idx, values,
-                prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+        if (targetMode == Mode.BLOCK_PREFIX_SC) {
+            return encodeBlockSuffixesSingleChar(n, fastAscii, numGroups, ctrl, idx, values,
+                    prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+        }
+        if (targetMode == Mode.BLOCK_PREFIX_OPT_HOPE) {
+            return encodeArenaOptHope(Mode.BLOCK_PREFIX_OPT_HOPE, HopeEncoder.Mode.OPT_HOPE,
+                    fastAscii, n, numGroups, ctrl, idx, values,
+                    prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+        }
+        boolean use12 = (targetMode == Mode.BLOCK_PREFIX_FSST12 || targetMode == Mode.BLOCK_PREFIX_OPT_FSST12);
+        boolean opt = (targetMode == Mode.BLOCK_PREFIX_OPT_FSST || targetMode == Mode.BLOCK_PREFIX_OPT_FSST12);
+        return encodeArenaFsst(targetMode, fastAscii, n, numGroups, ctrl, idx, values,
+                prefExact, blockPrefOff, rawSufArena.buf, rawSufOff, use12, opt);
     }
 
     private static void flushBlock(byte[][] blkKeys, int[] blkLens, int count, int blockIdx, int firstEntryIdx,
@@ -306,7 +500,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         encOff[n] = encArena.pos;
         return new SwissCsrStringMap<>(Mode.BLOCK_PREFIX_SC, fastAscii, n, numGroups,
                 ctrl, idx, values, encArena.toExactArray(), encOff,
-                prefExact, blockPrefOff, scEnc);
+                prefExact, blockPrefOff, scEnc, null, null);
     }
 
     /* ===================== Construction: Standalone fromArrays ===================== */
@@ -383,7 +577,42 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
             }
             dataOff[n] = data.pos;
             return new SwissCsrStringMap<>(Mode.PACKED_RAW, fastAscii, n, numGroups,
-                    ctrl, idx, outVals, data.toExactArray(), dataOff, null, null, null);
+                    ctrl, idx, outVals, data.toExactArray(), dataOff, null, null, null, null, null);
+        }
+
+        if (mode == Mode.FSST || mode == Mode.FSST12 || mode == Mode.OPT_FSST || mode == Mode.OPT_FSST12) {
+            int[] rawOff = new int[n + 1];
+            ByteArenaBuilder rawArena = new ByteArenaBuilder(Math.max(256, n * 16));
+            for (int i = 0; i < n; i++) {
+                int oi = order[i];
+                byte[] raw = canon[oi];
+                outVals[i] = values[oi];
+                rawOff[i] = rawArena.pos;
+                rawArena.append(raw, 0, raw.length);
+                insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, raw.length), i);
+            }
+            rawOff[n] = rawArena.pos;
+            boolean use12 = (mode == Mode.FSST12 || mode == Mode.OPT_FSST12);
+            boolean opt = (mode == Mode.OPT_FSST || mode == Mode.OPT_FSST12);
+            return encodeArenaFsst(mode, fastAscii, n, numGroups, ctrl, idx, outVals,
+                    null, null, rawArena.buf, rawOff, use12, opt);
+        }
+
+        if (mode == Mode.OPT_HOPE || mode == Mode.OPT_HOPE_12) {
+            int[] rawOff = new int[n + 1];
+            ByteArenaBuilder rawArena = new ByteArenaBuilder(Math.max(256, n * 16));
+            for (int i = 0; i < n; i++) {
+                int oi = order[i];
+                byte[] raw = canon[oi];
+                outVals[i] = values[oi];
+                rawOff[i] = rawArena.pos;
+                rawArena.append(raw, 0, raw.length);
+                insertSwiss(ctrl, idx, numGroups, hashRawBytes(raw, 0, raw.length), i);
+            }
+            rawOff[n] = rawArena.pos;
+            HopeEncoder.Mode hm = (mode == Mode.OPT_HOPE_12) ? HopeEncoder.Mode.OPT_HOPE_12 : HopeEncoder.Mode.OPT_HOPE;
+            return encodeArenaOptHope(mode, hm, fastAscii, n, numGroups, ctrl, idx, outVals,
+                    null, null, rawArena.buf, rawArena.pos, rawOff);
         }
 
         if (mode == Mode.HOPE_ALM) {
@@ -413,7 +642,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
             }
             dataOff[n] = data.pos;
             return new SwissCsrStringMap<>(Mode.HOPE_ALM, fastAscii, n, numGroups,
-                    ctrl, idx, outVals, data.toExactArray(), dataOff, null, null, enc);
+                    ctrl, idx, outVals, data.toExactArray(), dataOff, null, null, enc, null, null);
         }
 
         // BLOCK_PREFIX_RAW or BLOCK_PREFIX_SC
@@ -462,10 +691,21 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         if (mode == Mode.BLOCK_PREFIX_RAW) {
             return new SwissCsrStringMap<>(Mode.BLOCK_PREFIX_RAW, fastAscii, n, numGroups,
                     ctrl, idx, outVals, rawSufArena.toExactArray(), rawSufOff,
-                    prefExact, blockPrefOff, null);
+                    prefExact, blockPrefOff, null, null, null);
         }
-        return encodeBlockSuffixesSingleChar(n, fastAscii, numGroups, ctrl, idx, outVals,
-                prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+        if (mode == Mode.BLOCK_PREFIX_SC) {
+            return encodeBlockSuffixesSingleChar(n, fastAscii, numGroups, ctrl, idx, outVals,
+                    prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+        }
+        if (mode == Mode.BLOCK_PREFIX_OPT_HOPE) {
+            return encodeArenaOptHope(Mode.BLOCK_PREFIX_OPT_HOPE, HopeEncoder.Mode.OPT_HOPE,
+                    fastAscii, n, numGroups, ctrl, idx, outVals,
+                    prefExact, blockPrefOff, rawSufArena.buf, rawSufArena.pos, rawSufOff);
+        }
+        boolean use12 = (mode == Mode.BLOCK_PREFIX_FSST12 || mode == Mode.BLOCK_PREFIX_OPT_FSST12);
+        boolean opt = (mode == Mode.BLOCK_PREFIX_OPT_FSST || mode == Mode.BLOCK_PREFIX_OPT_FSST12);
+        return encodeArenaFsst(mode, fastAscii, n, numGroups, ctrl, idx, outVals,
+                prefExact, blockPrefOff, rawSufArena.buf, rawSufOff, use12, opt);
     }
 
     /* ===================== Hot-Path O(1) Swiss Lookup (0 B/op) ===================== */
@@ -584,7 +824,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         int dEnd = dataOff[i + 1];
         return switch (mode) {
             case PACKED_RAW -> matchRawSliceFastAscii(s, 0, s.length(), dataArena, dOff, dEnd);
-            case HOPE_ALM -> encoder.matchesEncodedFastAscii(s, 0, dataArena, dOff, dEnd);
+            case HOPE_ALM, OPT_HOPE, OPT_HOPE_12 -> encoder.matchesEncodedFastAscii(s, 0, dataArena, dOff, dEnd);
             case BLOCK_PREFIX_RAW -> {
                 int b = i >>> BLOCK_SHIFT;
                 int pOff = blockPrefOff[b];
@@ -597,7 +837,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
                 yield matchRawSliceFastAscii(s, 0, pLen, blockPrefArena, pOff, pEnd)
                         && matchRawSliceFastAscii(s, pLen, sLen, dataArena, dOff, dEnd);
             }
-            case BLOCK_PREFIX_SC -> {
+            case BLOCK_PREFIX_SC, BLOCK_PREFIX_OPT_HOPE -> {
                 int b = i >>> BLOCK_SHIFT;
                 int pOff = blockPrefOff[b];
                 int pEnd = blockPrefOff[b + 1];
@@ -606,6 +846,28 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
                     yield false;
                 }
                 yield encoder.matchesEncodedFastAscii(s, pLen, dataArena, dOff, dEnd);
+            }
+            case FSST, OPT_FSST -> fsst8Decoder.matchesEncodedFastAscii(s, 0, dataArena, dOff, dEnd);
+            case FSST12, OPT_FSST12 -> fsst12Decoder.matchesEncodedFastAscii(s, 0, dataArena, dOff, dEnd);
+            case BLOCK_PREFIX_FSST, BLOCK_PREFIX_OPT_FSST -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                if (s.length() < pLen || !matchRawSliceFastAscii(s, 0, pLen, blockPrefArena, pOff, pEnd)) {
+                    yield false;
+                }
+                yield fsst8Decoder.matchesEncodedFastAscii(s, pLen, dataArena, dOff, dEnd);
+            }
+            case BLOCK_PREFIX_FSST12, BLOCK_PREFIX_OPT_FSST12 -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                if (s.length() < pLen || !matchRawSliceFastAscii(s, 0, pLen, blockPrefArena, pOff, pEnd)) {
+                    yield false;
+                }
+                yield fsst12Decoder.matchesEncodedFastAscii(s, pLen, dataArena, dOff, dEnd);
             }
         };
     }
@@ -616,7 +878,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         return switch (mode) {
             case PACKED_RAW -> raw.length == (dEnd - dOff)
                     && Arrays.equals(raw, 0, raw.length, dataArena, dOff, dEnd);
-            case HOPE_ALM -> encoder.matchesEncodedBytes(raw, 0, raw.length, dataArena, dOff, dEnd);
+            case HOPE_ALM, OPT_HOPE, OPT_HOPE_12 -> encoder.matchesEncodedBytes(raw, 0, raw.length, dataArena, dOff, dEnd);
             case BLOCK_PREFIX_RAW -> {
                 int b = i >>> BLOCK_SHIFT;
                 int pOff = blockPrefOff[b];
@@ -627,7 +889,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
                         && Arrays.equals(raw, 0, pLen, blockPrefArena, pOff, pEnd)
                         && Arrays.equals(raw, pLen, raw.length, dataArena, dOff, dEnd);
             }
-            case BLOCK_PREFIX_SC -> {
+            case BLOCK_PREFIX_SC, BLOCK_PREFIX_OPT_HOPE -> {
                 int b = i >>> BLOCK_SHIFT;
                 int pOff = blockPrefOff[b];
                 int pEnd = blockPrefOff[b + 1];
@@ -635,6 +897,26 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
                 yield raw.length >= pLen
                         && Arrays.equals(raw, 0, pLen, blockPrefArena, pOff, pEnd)
                         && encoder.matchesEncodedBytes(raw, pLen, raw.length, dataArena, dOff, dEnd);
+            }
+            case FSST, OPT_FSST -> fsst8Decoder.matchesEncodedBytes(raw, 0, raw.length, dataArena, dOff, dEnd);
+            case FSST12, OPT_FSST12 -> fsst12Decoder.matchesEncodedBytes(raw, 0, raw.length, dataArena, dOff, dEnd);
+            case BLOCK_PREFIX_FSST, BLOCK_PREFIX_OPT_FSST -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                yield raw.length >= pLen
+                        && Arrays.equals(raw, 0, pLen, blockPrefArena, pOff, pEnd)
+                        && fsst8Decoder.matchesEncodedBytes(raw, pLen, raw.length, dataArena, dOff, dEnd);
+            }
+            case BLOCK_PREFIX_FSST12, BLOCK_PREFIX_OPT_FSST12 -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pEnd = blockPrefOff[b + 1];
+                int pLen = pEnd - pOff;
+                yield raw.length >= pLen
+                        && Arrays.equals(raw, 0, pLen, blockPrefArena, pOff, pEnd)
+                        && fsst12Decoder.matchesEncodedBytes(raw, pLen, raw.length, dataArena, dOff, dEnd);
             }
         };
     }
@@ -780,7 +1062,7 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
         int dLen = dataOff[i + 1] - dOff;
         return switch (mode) {
             case PACKED_RAW -> HopeEncoder.decodeRawBytesToString(dataArena, dOff, dLen, allFastAscii);
-            case HOPE_ALM -> encoder.decode(dataArena, dOff, dLen, scratch);
+            case HOPE_ALM, OPT_HOPE, OPT_HOPE_12 -> encoder.decode(dataArena, dOff, dLen, scratch);
             case BLOCK_PREFIX_RAW -> {
                 int b = i >>> BLOCK_SHIFT;
                 int pOff = blockPrefOff[b];
@@ -798,11 +1080,49 @@ public final class SwissCsrStringMap<V> extends AbstractMap<String, V> {
                 }
                 yield HopeEncoder.decodeRawBytesToString(buf, 0, total, allFastAscii);
             }
-            case BLOCK_PREFIX_SC -> {
+            case BLOCK_PREFIX_SC, BLOCK_PREFIX_OPT_HOPE -> {
                 int b = i >>> BLOCK_SHIFT;
                 int pOff = blockPrefOff[b];
                 int pLen = blockPrefOff[b + 1] - pOff;
                 yield encoder.decodeWithPrefix(blockPrefArena, pOff, pLen, dataArena, dOff, dLen, scratch);
+            }
+            case FSST, OPT_FSST -> {
+                if (allFastAscii) {
+                    yield fsst8Decoder.decodeWithPrefix(null, 0, 0, dataArena, dOff, dOff + dLen, scratch, true);
+                }
+                int[] lenOut = new int[1];
+                byte[] raw = fsst8Decoder.decodeWithPrefixBytes(null, 0, 0, dataArena, dOff, dOff + dLen, scratch, lenOut);
+                yield HopeEncoder.decodeRawBytesToString(raw, 0, lenOut[0], false);
+            }
+            case FSST12, OPT_FSST12 -> {
+                if (allFastAscii) {
+                    yield fsst12Decoder.decodeWithPrefix(null, 0, 0, dataArena, dOff, dOff + dLen, scratch, true);
+                }
+                int[] lenOut = new int[1];
+                byte[] raw = fsst12Decoder.decodeWithPrefixBytes(null, 0, 0, dataArena, dOff, dOff + dLen, scratch, lenOut);
+                yield HopeEncoder.decodeRawBytesToString(raw, 0, lenOut[0], false);
+            }
+            case BLOCK_PREFIX_FSST, BLOCK_PREFIX_OPT_FSST -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pLen = blockPrefOff[b + 1] - pOff;
+                if (allFastAscii) {
+                    yield fsst8Decoder.decodeWithPrefix(blockPrefArena, pOff, pLen, dataArena, dOff, dOff + dLen, scratch, true);
+                }
+                int[] lenOut = new int[1];
+                byte[] raw = fsst8Decoder.decodeWithPrefixBytes(blockPrefArena, pOff, pLen, dataArena, dOff, dOff + dLen, scratch, lenOut);
+                yield HopeEncoder.decodeRawBytesToString(raw, 0, lenOut[0], false);
+            }
+            case BLOCK_PREFIX_FSST12, BLOCK_PREFIX_OPT_FSST12 -> {
+                int b = i >>> BLOCK_SHIFT;
+                int pOff = blockPrefOff[b];
+                int pLen = blockPrefOff[b + 1] - pOff;
+                if (allFastAscii) {
+                    yield fsst12Decoder.decodeWithPrefix(blockPrefArena, pOff, pLen, dataArena, dOff, dOff + dLen, scratch, true);
+                }
+                int[] lenOut = new int[1];
+                byte[] raw = fsst12Decoder.decodeWithPrefixBytes(blockPrefArena, pOff, pLen, dataArena, dOff, dOff + dLen, scratch, lenOut);
+                yield HopeEncoder.decodeRawBytesToString(raw, 0, lenOut[0], false);
             }
         };
     }

@@ -31,7 +31,9 @@ public final class HopeEncoder {
 
     public enum Mode {
         SINGLE_CHAR,
-        ALM
+        ALM,
+        OPT_HOPE,
+        OPT_HOPE_12
     }
 
     /**
@@ -132,6 +134,9 @@ public final class HopeEncoder {
         }
         if (mode == Mode.SINGLE_CHAR || count == 0) {
             return trainSingleChar(keys, count, fastAscii, universalAscii);
+        }
+        if (mode == Mode.OPT_HOPE || mode == Mode.OPT_HOPE_12) {
+            return trainOptHopeFromStrings(keys, count, fastAscii, universalAscii, mode);
         }
         return trainAlm(keys, count, fastAscii, universalAscii);
     }
@@ -474,6 +479,527 @@ public final class HopeEncoder {
                 almRootNode, nodeChildOff, nodeChildCnt, nodeEscOff,
                 edgeByte, edgeChild, escRank, rankCodes,
                 decNodes, tokArena, tokOff, tokLen);
+    }
+
+    /* ===================== Training: OptHOPE & OptHOPE-12 (2D/3D + Bit-Gain Pruning) ===================== */
+
+    private static HopeEncoder trainOptHopeFromStrings(String[] keys, int count, boolean fastAscii,
+                                                       boolean universalAscii, Mode mode) {
+        long[] byteFreqs = new long[256];
+        byteFreqs[END_SYM] = Math.max(1L, count);
+        if (universalAscii) {
+            for (int b = 2; b <= 127; b++) byteFreqs[b] = 1L;
+        }
+        int maxSampleBytes = (mode == Mode.OPT_HOPE_12) ? (128 * 1024) : (64 * 1024);
+        int step = Math.max(1, count / 2048);
+        byte[][] samples = new byte[Math.min(count, 4096)][];
+        int sc = 0;
+        int sBytes = 0;
+        for (int i = 0; i < count; i++) {
+            byte[] raw = fastAscii ? encodeRawUtf8(keys[i]) : encodeCanonicalUtf8(keys[i]);
+            for (byte rb : raw) byteFreqs[rb & 0xFF]++;
+            if (i % step == 0 && sc < samples.length && sBytes < maxSampleBytes) {
+                samples[sc++] = raw;
+                sBytes += raw.length;
+            }
+        }
+        return trainOptHopeFromSamples(samples, sc, byteFreqs, fastAscii, mode);
+    }
+
+    /**
+     * Trains an **OptHOPE** ({@code <= 512} symbols) or **OptHOPE-12** ({@code <= 2048} symbols)
+     * strictly order-preserving encoder (HOPE Theorem 1 + {@code formal/hope/Hope/OptHope.lean}):
+     * <ol>
+     *   <li>100%-coverage active alphabet seeded from {@code exactByteFreqs[0..255]}.</li>
+     *   <li>Multi-generation 2D pair + **3D triple** multi-token merging scored by exact
+     *       **Hu-Tucker bit savings** per added trie rank.</li>
+     *   <li>Bottom-up dead-edge &amp; low-gain subtree pruning (preserving {@code AlmOrdered} via
+     *       {@code Hope.numberShape_ordered}).</li>
+     *   <li>Monotonic best-generation selection minimizing actual encoded sample bits.</li>
+     * </ol>
+     */
+    public static HopeEncoder trainOptHopeFromSamples(byte[][] samples, int sampleCount,
+                                                      long[] exactByteFreqs, boolean fastAscii,
+                                                      Mode mode) {
+        final int MAX_TOKEN_LEN = 16;
+        final int MAX_SYMBOLS = (mode == Mode.OPT_HOPE_12) ? 2048 : 512;
+
+        // Step 1: Build complete 1-level trie over all active bytes + END_SYM
+        BuilderNode root = new BuilderNode(new byte[0], 0);
+        root.isLeaf = false;
+        int baseSyms = 0;
+        for (int b = 0; b < 256; b++) {
+            if (b == END_SYM || exactByteFreqs[b] > 0L) {
+                byte[] tok = (b == END_SYM) ? new byte[0] : new byte[]{(byte) b};
+                BuilderNode leaf = new BuilderNode(tok, 1);
+                leaf.isEnd = (b == END_SYM);
+                root.children[b] = leaf;
+                baseSyms++;
+            }
+        }
+        if (sampleCount == 0 || baseSyms <= 1) {
+            return compileBuilderToEncoder(root, samples, sampleCount, fastAscii, mode);
+        }
+
+        HopeEncoder bestEnc = null;
+        long bestBits = Long.MAX_VALUE;
+        int[] tokBuf = new int[512];
+
+        final int GENERATIONS = 5;
+        for (int gen = 0; gen < GENERATIONS; gen++) {
+            rebuildEdgeBytes(root);
+            // Compile current trie + Hu-Tucker codebook to obtain exact bit lengths & rank IDs
+            CompiledBuilder cb = compileBuilderWithMeta(root, samples, sampleCount, fastAscii, mode);
+            HopeEncoder curEnc = cb.encoder;
+            int numRanks = cb.numRanks;
+            int[] rankCodes = curEnc.rankCodes;
+
+            // Measure exact encoded bits on full sample + collect 1D, 2D pair, and 3D triple stats
+            long totalBits = 0L;
+            long totalTokens = 0L;
+            int[] rankCount = new int[numRanks];
+            OptLongIntMap pairCounts = new OptLongIntMap(8192);
+            OptLongIntMap tripleCounts = new OptLongIntMap(16384);
+
+            for (int si = 0; si < sampleCount; si++) {
+                byte[] s = samples[si];
+                int slen = s.length;
+                if (slen + 2 > tokBuf.length) {
+                    tokBuf = new int[Math.max(slen + 2, tokBuf.length << 1)];
+                }
+                int tCnt = tokenizeSample(s, slen, curEnc, tokBuf);
+                int prev2 = -1;
+                int prev1 = -1;
+                for (int ti = 0; ti < tCnt; ti++) {
+                    int r = tokBuf[ti];
+                    totalBits += (rankCodes[r] >>> 24);
+                    totalTokens++;
+                    rankCount[r]++;
+                    if (prev1 >= 0 && !cb.rankIsEnd[r] && !cb.rankIsEnd[prev1]) {
+                        int l1 = cb.rankTokens[prev1].length;
+                        int l0 = cb.rankTokens[r].length;
+                        if (l1 > 0 && l0 > 0 && l1 + l0 <= MAX_TOKEN_LEN) {
+                            pairCounts.increment(((long) prev1 << 16) | r);
+                        }
+                        if (prev2 >= 0 && !cb.rankIsEnd[prev2]) {
+                            int l2 = cb.rankTokens[prev2].length;
+                            if (l2 > 0 && l2 + l1 + l0 <= MAX_TOKEN_LEN) {
+                                tripleCounts.increment(((long) prev2 << 32) | ((long) prev1 << 16) | r);
+                            }
+                        }
+                    }
+                    prev2 = prev1;
+                    prev1 = r;
+                }
+                // Add END_OF_KEY bits for string terminator
+                int endRank = ~curEnc.almNodeChildOff[curEnc.almRootNode[END_SYM]];
+                totalBits += (rankCodes[endRank] >>> 24);
+                rankCount[endRank]++;
+            }
+
+            if (totalBits < bestBits) {
+                bestBits = totalBits;
+                bestEnc = curEnc;
+            }
+            if (gen == GENERATIONS - 1) {
+                break;
+            }
+
+            // Step 2a: Prune dead child edges (subtree total count == 0) to reclaim Hu-Tucker code space!
+            if (gen >= 1) {
+                pruneDeadSubtrees(root, rankCount);
+                rebuildEdgeBytes(root);
+            }
+            int currentSymbols = countTrieSymbols(root);
+
+            // Step 2b: Score 2D pairs and 3D triples by exact Hu-Tucker bit savings
+            final long totTokFinal = Math.max(1L, totalTokens);
+            List<MergeCand> merges = new ArrayList<>(512);
+            final int minFreq = Math.max(3, sampleCount / 256);
+
+            pairCounts.forEach((pKey, freq) -> {
+                if (freq < minFreq) return;
+                int r0 = (int) ((pKey >>> 16) & 0xFFFFL);
+                int r1 = (int) (pKey & 0xFFFFL);
+                byte[] b0 = cb.rankTokens[r0];
+                byte[] b1 = cb.rankTokens[r1];
+                int catLen = b0.length + b1.length;
+                if (catLen < 2 || catLen > MAX_TOKEN_LEN) return;
+                int oldBits = (rankCodes[r0] >>> 24) + (rankCodes[r1] >>> 24);
+                int estNewBits = estimateCodeBits(freq, totTokFinal);
+                int savedPerOcc = oldBits - estNewBits;
+                if (savedPerOcc <= 0) return;
+                byte[] cat = new byte[catLen];
+                System.arraycopy(b0, 0, cat, 0, b0.length);
+                System.arraycopy(b1, 0, cat, b0.length, b1.length);
+                merges.add(new MergeCand(cat, (long) freq * savedPerOcc, freq));
+            });
+
+            tripleCounts.forEach((tKey, freq) -> {
+                if (freq < minFreq) return;
+                int r0 = (int) ((tKey >>> 32) & 0xFFFFL);
+                int r1 = (int) ((tKey >>> 16) & 0xFFFFL);
+                int r2 = (int) (tKey & 0xFFFFL);
+                byte[] b0 = cb.rankTokens[r0];
+                byte[] b1 = cb.rankTokens[r1];
+                byte[] b2 = cb.rankTokens[r2];
+                int catLen = b0.length + b1.length + b2.length;
+                if (catLen < 3 || catLen > MAX_TOKEN_LEN) return;
+                int oldBits = (rankCodes[r0] >>> 24) + (rankCodes[r1] >>> 24) + (rankCodes[r2] >>> 24);
+                int estNewBits = estimateCodeBits(freq, totTokFinal);
+                int savedPerOcc = oldBits - estNewBits;
+                if (savedPerOcc <= 0) return;
+                byte[] cat = new byte[catLen];
+                System.arraycopy(b0, 0, cat, 0, b0.length);
+                System.arraycopy(b1, 0, cat, b0.length, b1.length);
+                System.arraycopy(b2, 0, cat, b0.length + b1.length, b2.length);
+                merges.add(new MergeCand(cat, (long) freq * savedPerOcc, freq));
+            });
+
+            if (merges.isEmpty()) {
+                break;
+            }
+
+            // Rank candidates by bit-savings per newly added trie symbol slot!
+            merges.sort((a, b) -> Long.compare(b.bitGain, a.bitGain));
+
+            int budgetThisGen = Math.min(MAX_SYMBOLS,
+                    (gen == 0) ? (baseSyms + (MAX_SYMBOLS - baseSyms) / 2)
+                               : (gen == 1 ? (baseSyms + ((MAX_SYMBOLS - baseSyms) * 3) / 4) : MAX_SYMBOLS));
+            int addedAny = 0;
+            for (MergeCand mc : merges) {
+                if (currentSymbols >= budgetThisGen - 2) break;
+                int needed = countNewSymbolsForPath(root, mc.bytes);
+                if (needed <= 0) continue; // already in trie
+                if (currentSymbols + needed > budgetThisGen) continue;
+                // Require meaningful bit-saving per added rank (avoid bloating trie with noisy paths)
+                if (mc.bitGain < (long) needed * Math.max(12L, sampleCount / 64L)) continue;
+                insertPathIntoBuilder(root, mc.bytes);
+                currentSymbols += needed;
+                addedAny++;
+                if (addedAny >= (MAX_SYMBOLS >>> 2)) break;
+            }
+            if (addedAny == 0) {
+                break;
+            }
+        }
+        return bestEnc;
+    }
+
+    private record MergeCand(byte[] bytes, long bitGain, int freq) {}
+
+    private record CompiledBuilder(HopeEncoder encoder, int numRanks, byte[][] rankTokens, boolean[] rankIsEnd) {}
+
+    private static int estimateCodeBits(int freq, long totalTokens) {
+        long ratio = Math.max(1L, totalTokens / Math.max(1, freq));
+        int log2 = 63 - Long.numberOfLeadingZeros(ratio);
+        return Math.max(3, Math.min(MAX_CODE_LEN - 2, log2 + 1));
+    }
+
+    private static int tokenizeSample(byte[] s, int len, HopeEncoder enc, int[] outRanks) {
+        int[] rootNode = enc.almRootNode;
+        int[] childOff = enc.almNodeChildOff;
+        int[] childCnt = enc.almNodeChildCnt;
+        int[] escOff = enc.almNodeEscOff;
+        byte[] edgeByte = enc.almEdgeByte;
+        int[] edgeChild = enc.almEdgeChild;
+        int[] escRank = enc.almEscRank;
+
+        int pos = 0;
+        int out = 0;
+        while (pos < len) {
+            int nid = rootNode[s[pos] & 0xFF];
+            if (nid < 0) {
+                pos++;
+                continue;
+            }
+            pos++;
+            int r;
+            while (true) {
+                int off = childOff[nid];
+                if (off < 0) {
+                    r = ~off;
+                    break;
+                }
+                int nb = (pos < len) ? (s[pos] & 0xFF) : END_SYM;
+                int cnt = childCnt[nid];
+                int k = 0;
+                while (k < cnt && (edgeByte[off + k] & 0xFF) < nb) k++;
+                if (k < cnt && (edgeByte[off + k] & 0xFF) == nb) {
+                    nid = edgeChild[off + k];
+                    if (pos < len) pos++;
+                } else {
+                    r = escRank[escOff[nid] + k];
+                    break;
+                }
+            }
+            outRanks[out++] = r;
+        }
+        return out;
+    }
+
+    /** Bottom-up pruning of dead subtrees (0 occurrences in sample) beneath root's 1-byte children. */
+    private static long pruneDeadSubtrees(BuilderNode node, int[] rankCount) {
+        if (node.isLeaf) {
+            return (node.rank >= 0 && node.rank < rankCount.length) ? rankCount[node.rank] : 0L;
+        }
+        long total = 0L;
+        if (node.escRanks != null) {
+            for (int er : node.escRanks) {
+                if (er >= 0 && er < rankCount.length) total += rankCount[er];
+            }
+        }
+        for (int b = 0; b < 256; b++) {
+            BuilderNode ch = node.children[b];
+            if (ch == null) continue;
+            long chTotal = pruneDeadSubtrees(ch, rankCount);
+            if (node.depth >= 1 && chTotal == 0L) {
+                // Dead edge beneath a 1-byte root symbol: safe to prune (never remove root's base alphabet!)
+                node.children[b] = null;
+            } else {
+                total += chTotal;
+            }
+        }
+        return total;
+    }
+
+    private static int countTrieSymbols(BuilderNode root) {
+        int total = 0;
+        for (int b = 0; b < 256; b++) {
+            if (root.children[b] != null) {
+                total += countSubtreeSymbols(root.children[b]);
+            }
+        }
+        return total;
+    }
+
+    private static int countSubtreeSymbols(BuilderNode node) {
+        if (node.isLeaf) return 1;
+        int cnt = 0;
+        int sum = 0;
+        for (int b = 0; b < 256; b++) {
+            if (node.children[b] != null) {
+                cnt++;
+                sum += countSubtreeSymbols(node.children[b]);
+            }
+        }
+        return (cnt == 0) ? 1 : (sum + cnt + 1);
+    }
+
+    private static int countNewSymbolsForPath(BuilderNode root, byte[] path) {
+        if (path.length < 2) return 0;
+        BuilderNode cur = root.children[path[0] & 0xFF];
+        if (cur == null || cur.isEnd) return 0;
+        int added = 0;
+        for (int i = 1; i < path.length; i++) {
+            int b = path[i] & 0xFF;
+            if (b == END_SYM) return 0;
+            BuilderNode next = cur.children[b];
+            if (next == null) {
+                // Adding an edge to a leaf turns 1 leaf into (1 child + 2 escapes = +2 net symbols);
+                // adding an edge to an internal node adds (1 child + 1 escape = +2 net symbols).
+                added += 2;
+                // All remaining suffix bytes will each create a new leaf -> +2 per remaining byte
+                added += 2 * (path.length - 1 - i);
+                return added;
+            }
+            cur = next;
+        }
+        return added;
+    }
+
+    private static void insertPathIntoBuilder(BuilderNode root, byte[] path) {
+        if (path.length < 2) return;
+        BuilderNode cur = root.children[path[0] & 0xFF];
+        if (cur == null || cur.isEnd) return;
+        for (int i = 1; i < path.length; i++) {
+            int b = path[i] & 0xFF;
+            if (b == END_SYM) return;
+            BuilderNode next = cur.children[b];
+            if (next == null) {
+                byte[] ctok = Arrays.copyOf(cur.token, cur.token.length + 1);
+                ctok[cur.token.length] = (byte) b;
+                next = new BuilderNode(ctok, cur.depth + 1);
+                cur.children[b] = next;
+                cur.isLeaf = false;
+            }
+            cur = next;
+        }
+    }
+
+    private static HopeEncoder compileBuilderToEncoder(BuilderNode root, byte[][] samples, int sampleCount,
+                                                       boolean fastAscii, Mode mode) {
+        return compileBuilderWithMeta(root, samples, sampleCount, fastAscii, mode).encoder;
+    }
+
+    private static CompiledBuilder compileBuilderWithMeta(BuilderNode root, byte[][] samples, int sampleCount,
+                                                          boolean fastAscii, Mode mode) {
+        rebuildEdgeBytes(root);
+        List<byte[]> rankTokensList = new ArrayList<>(512);
+        List<Boolean> rankIsEndList = new ArrayList<>(512);
+        List<BuilderNode> flatNodes = new ArrayList<>();
+        assignRanksAndFlatten(root, rankTokensList, rankIsEndList, flatNodes);
+        int numRanks = rankTokensList.size();
+
+        int[] almRootNode = new int[256];
+        Arrays.fill(almRootNode, -1);
+        for (int b = 0; b < 256; b++) {
+            if (root.children[b] != null) {
+                almRootNode[b] = root.children[b].nodeId;
+            }
+        }
+        int numNodes = flatNodes.size();
+        int[] nodeChildOff = new int[numNodes];
+        int[] nodeChildCnt = new int[numNodes];
+        int[] nodeEscOff = new int[numNodes];
+        int totalEdges = 0;
+        int totalEsc = 0;
+        for (BuilderNode bn : flatNodes) {
+            if (!bn.isLeaf) {
+                totalEdges += bn.edgeBytes.length;
+                totalEsc += bn.edgeBytes.length + 1;
+            }
+        }
+        byte[] edgeByte = new byte[totalEdges];
+        int[] edgeChild = new int[totalEdges];
+        int[] escRank = new int[totalEsc];
+        int ePos = 0;
+        int escPos = 0;
+        for (int nid = 0; nid < numNodes; nid++) {
+            BuilderNode bn = flatNodes.get(nid);
+            if (bn.isLeaf) {
+                nodeChildOff[nid] = ~bn.rank;
+            } else {
+                nodeChildOff[nid] = ePos;
+                nodeChildCnt[nid] = bn.edgeBytes.length;
+                nodeEscOff[nid] = escPos;
+                for (int k = 0; k < bn.edgeBytes.length; k++) {
+                    int cb = bn.edgeBytes[k];
+                    edgeByte[ePos] = (byte) cb;
+                    edgeChild[ePos] = bn.children[cb].nodeId;
+                    ePos++;
+                }
+                for (int k = 0; k <= bn.edgeBytes.length; k++) {
+                    escRank[escPos++] = bn.escRanks[k];
+                }
+            }
+        }
+
+        // Exact sample rank frequency counting (weight 1L floor for zero-freq escapes)
+        long[] rankFreq = new long[numRanks];
+        Arrays.fill(rankFreq, 1L);
+        for (int si = 0; si < sampleCount; si++) {
+            byte[] s = samples[si];
+            accumulateAlmRankFreqs(s, s.length, 32L,
+                    almRootNode, nodeChildOff, nodeChildCnt, nodeEscOff, edgeByte, edgeChild, escRank, rankFreq);
+        }
+        int endRank = ~nodeChildOff[almRootNode[END_SYM]];
+        rankFreq[endRank] += Math.max(1L, sampleCount) * 32L;
+
+        int[] rankCodes = buildHuTuckerCodes(rankFreq);
+        int[] decNodes = buildDecodeTrie(rankCodes);
+
+        byte[][] rankTokens = new byte[numRanks][];
+        boolean[] rankIsEnd = new boolean[numRanks];
+        int totalTokBytes = 0;
+        for (int r = 0; r < numRanks; r++) {
+            rankTokens[r] = rankTokensList.get(r);
+            rankIsEnd[r] = rankIsEndList.get(r);
+            totalTokBytes += rankTokens[r].length;
+        }
+        byte[] tokArena = new byte[totalTokBytes];
+        int[] tokOff = new int[numRanks];
+        short[] tokLen = new short[numRanks];
+        int aPos = 0;
+        for (int r = 0; r < numRanks; r++) {
+            tokOff[r] = aPos;
+            if (rankIsEnd[r]) {
+                tokLen[r] = -1;
+            } else {
+                byte[] tb = rankTokens[r];
+                System.arraycopy(tb, 0, tokArena, aPos, tb.length);
+                aPos += tb.length;
+                tokLen[r] = (short) tb.length;
+            }
+        }
+
+        HopeEncoder enc = new HopeEncoder(mode, fastAscii, null,
+                almRootNode, nodeChildOff, nodeChildCnt, nodeEscOff,
+                edgeByte, edgeChild, escRank, rankCodes,
+                decNodes, tokArena, tokOff, tokLen);
+        return new CompiledBuilder(enc, numRanks, rankTokens, rankIsEnd);
+    }
+
+    /** Fast open-addressing long->int frequency map for OptHOPE 2D/3D token merges. */
+    private static final class OptLongIntMap {
+        private long[] keys;
+        private int[] counts;
+        private int mask;
+        private int size;
+
+        OptLongIntMap(int initialCap) {
+            int cap = Integer.highestOneBit(Math.max(16, initialCap) - 1) << 1;
+            this.keys = new long[cap];
+            this.counts = new int[cap];
+            this.mask = cap - 1;
+        }
+
+        void increment(long key) {
+            if ((size + 1) * 3 >= keys.length * 2) {
+                rehash();
+            }
+            int idx = mix(key) & mask;
+            for (;;) {
+                int c = counts[idx];
+                if (c == 0) {
+                    keys[idx] = key;
+                    counts[idx] = 1;
+                    size++;
+                    return;
+                }
+                if (keys[idx] == key) {
+                    counts[idx] = c + 1;
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        private static int mix(long k) {
+            long h = (k ^ (k >>> 30)) * 0xBF58476D1CE4E5B9L;
+            return (int) (h ^ (h >>> 31));
+        }
+
+        private void rehash() {
+            int newCap = keys.length << 1;
+            long[] nk = new long[newCap];
+            int[] nc = new int[newCap];
+            int nm = newCap - 1;
+            for (int i = 0; i < keys.length; i++) {
+                int c = counts[i];
+                if (c != 0) {
+                    int idx = mix(keys[i]) & nm;
+                    while (nc[idx] != 0) idx = (idx + 1) & nm;
+                    nk[idx] = keys[i];
+                    nc[idx] = c;
+                }
+            }
+            keys = nk;
+            counts = nc;
+            mask = nm;
+        }
+
+        @FunctionalInterface
+        interface Visitor {
+            void accept(long key, int freq);
+        }
+
+        void forEach(Visitor v) {
+            for (int i = 0; i < keys.length; i++) {
+                int c = counts[i];
+                if (c != 0) v.accept(keys[i], c);
+            }
+        }
     }
 
     private static void rebuildEdgeBytes(BuilderNode node) {

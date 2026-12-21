@@ -1,6 +1,7 @@
 import Hope.BitCode
 import Hope.SingleChar
 import Hope.Alm
+import Hope.OptHope
 
 /-!
 # HOPE (High-speed Order-Preserving Encoder) Formal Model

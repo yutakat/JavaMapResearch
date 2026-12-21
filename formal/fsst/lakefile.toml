@@ -1,0 +1,6 @@
+name = "fsst"
+version = "0.1.0"
+defaultTargets = ["Fsst"]
+
+[[lean_lib]]
+name = "Fsst"
