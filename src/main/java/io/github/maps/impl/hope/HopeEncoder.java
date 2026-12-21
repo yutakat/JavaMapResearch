@@ -1,5 +1,7 @@
 package io.github.maps.impl.hope;
 
+import io.github.maps.impl.onpair.OnPair16Encoder;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -33,7 +35,8 @@ public final class HopeEncoder {
         SINGLE_CHAR,
         ALM,
         OPT_HOPE,
-        OPT_HOPE_12
+        OPT_HOPE_12,
+        ONPAIR16_HOPE
     }
 
     /**
@@ -135,7 +138,7 @@ public final class HopeEncoder {
         if (mode == Mode.SINGLE_CHAR || count == 0) {
             return trainSingleChar(keys, count, fastAscii, universalAscii);
         }
-        if (mode == Mode.OPT_HOPE || mode == Mode.OPT_HOPE_12) {
+        if (mode == Mode.OPT_HOPE || mode == Mode.OPT_HOPE_12 || mode == Mode.ONPAIR16_HOPE) {
             return trainOptHopeFromStrings(keys, count, fastAscii, universalAscii, mode);
         }
         return trainAlm(keys, count, fastAscii, universalAscii);
@@ -490,8 +493,9 @@ public final class HopeEncoder {
         if (universalAscii) {
             for (int b = 2; b <= 127; b++) byteFreqs[b] = 1L;
         }
-        int maxSampleBytes = (mode == Mode.OPT_HOPE_12) ? (128 * 1024) : (64 * 1024);
-        int step = Math.max(1, count / 2048);
+        int maxSampleBytes = (mode == Mode.ONPAIR16_HOPE) ? (256 * 1024)
+                : (mode == Mode.OPT_HOPE_12 ? (128 * 1024) : (64 * 1024));
+        int step = Math.max(1, count / (mode == Mode.ONPAIR16_HOPE ? 4096 : 2048));
         byte[][] samples = new byte[Math.min(count, 4096)][];
         int sc = 0;
         int sBytes = 0;
@@ -503,7 +507,126 @@ public final class HopeEncoder {
                 sBytes += raw.length;
             }
         }
+        if (mode == Mode.ONPAIR16_HOPE) {
+            return trainOnPair16HopeFromSamples(samples, sc, byteFreqs, fastAscii);
+        }
         return trainOptHopeFromSamples(samples, sc, byteFreqs, fastAscii, mode);
+    }
+
+    /**
+     * Trains an **OnPair16-backed HOPE** strictly order-preserving encoder ({@code <= 2048}
+     * Hu-Tucker symbols):
+     * <ol>
+     *   <li>Runs single-pass randomized {@link OnPair16Encoder} pair-merging over the sample to
+     *       discover high-leverage multi-byte tokens (2..16 bytes) without 5-generation trie rebuilds.</li>
+     *   <li>Ranks discovered tokens by empirical byte-saving leverage {@code freq * (len - 1)} and
+     *       inserts them into an interval-completed {@code AlmShape} trie (strictly order-preserving
+     *       by HOPE Theorem 1 + {@code Hope.numberShape_ordered}).</li>
+     *   <li>Prunes dead subtrees via exact sample counting and runs Hu-Tucker entropy coding,
+     *       falling back to the 1-level {@code SINGLE_CHAR} codebook if it achieves fewer bits.</li>
+     * </ol>
+     */
+    public static HopeEncoder trainOnPair16HopeFromSamples(byte[][] samples, int sampleCount,
+                                                           long[] exactByteFreqs, boolean fastAscii) {
+        final int MAX_SYMBOLS = 2048;
+
+        BuilderNode root = new BuilderNode(new byte[0], 0);
+        root.isLeaf = false;
+        int baseSyms = 0;
+        for (int b = 0; b < 256; b++) {
+            if (b == END_SYM || exactByteFreqs[b] > 0L) {
+                byte[] tok = (b == END_SYM) ? new byte[0] : new byte[]{(byte) b};
+                BuilderNode leaf = new BuilderNode(tok, 1);
+                leaf.isEnd = (b == END_SYM);
+                root.children[b] = leaf;
+                baseSyms++;
+            }
+        }
+        if (sampleCount == 0 || baseSyms <= 1) {
+            return compileBuilderToEncoder(root, samples, sampleCount, fastAscii, Mode.ONPAIR16_HOPE);
+        }
+
+        // Baseline 1-level SINGLE_CHAR bit cost on sample for monotonic safety
+        CompiledBuilder baseCb = compileBuilderWithMeta(root, samples, sampleCount, fastAscii, Mode.ONPAIR16_HOPE);
+        long baseBits = measureSampleEncodedBits(baseCb.encoder, samples, sampleCount);
+
+        // Step 1: Discover multi-byte tokens (<= 16 B) via single-pass OnPair16
+        long sampleBytes = 0L;
+        for (int i = 0; i < sampleCount; i++) sampleBytes += samples[i].length;
+        int threshold = Math.max(3, OnPair16Encoder.computePaperThreshold(sampleBytes));
+        OnPair16Encoder onPair = OnPair16Encoder.trainFromSamples(
+                samples, sampleCount, 8192, threshold, OnPair16Encoder.MAX_TOKEN_LEN);
+        int[] tokFreq = onPair.measureTokenFrequencies(samples, sampleCount);
+        int nTok = onPair.tokenCount();
+
+        // Step 2: Collect valid multi-byte tokens (no END_SYM=0 byte) ranked by freq * (len - 1)
+        List<SeedPrefix> cands = new ArrayList<>(Math.max(16, nTok - 256));
+        for (int id = 256; id < nTok; id++) {
+            int f = tokFreq[id];
+            if (f < 2) continue;
+            byte[] tb = onPair.tokenBytes(id);
+            if (tb.length < 2) continue;
+            boolean hasEnd = false;
+            for (byte b : tb) {
+                if (b == END_SYM) {
+                    hasEnd = true;
+                    break;
+                }
+            }
+            if (hasEnd) continue;
+            cands.add(new SeedPrefix(tb, f));
+        }
+        cands.sort((a, b) -> Long.compare(
+                (long) b.weight * (b.bytes.length - 1),
+                (long) a.weight * (a.bytes.length - 1)));
+
+        int curSyms = baseSyms;
+        for (SeedPrefix sp : cands) {
+            if (curSyms >= MAX_SYMBOLS - 2) break;
+            int added = countNewSymbolsForPath(root, sp.bytes);
+            if (added > 0 && curSyms + added <= MAX_SYMBOLS) {
+                insertPathIntoBuilder(root, sp.bytes);
+                curSyms += added;
+            }
+        }
+
+        // Step 3: Compile once, prune dead subtrees (preserves AlmOrdered), recompile final Hu-Tucker
+        rebuildEdgeBytes(root);
+        CompiledBuilder cb1 = compileBuilderWithMeta(root, samples, sampleCount, fastAscii, Mode.ONPAIR16_HOPE);
+        int[] rankCount = new int[cb1.numRanks];
+        int[] tokBuf = new int[512];
+        for (int si = 0; si < sampleCount; si++) {
+            byte[] s = samples[si];
+            if (s.length + 2 > tokBuf.length) tokBuf = new int[Math.max(s.length + 2, tokBuf.length << 1)];
+            int tc = tokenizeSample(s, s.length, cb1.encoder, tokBuf);
+            for (int ti = 0; ti < tc; ti++) rankCount[tokBuf[ti]]++;
+            int endRank = ~cb1.encoder.almNodeChildOff[cb1.encoder.almRootNode[END_SYM]];
+            rankCount[endRank]++;
+        }
+        pruneDeadSubtrees(root, rankCount);
+        rebuildEdgeBytes(root);
+
+        CompiledBuilder finalCb = compileBuilderWithMeta(root, samples, sampleCount, fastAscii, Mode.ONPAIR16_HOPE);
+        long finalBits = measureSampleEncodedBits(finalCb.encoder, samples, sampleCount);
+        return (finalBits < baseBits) ? finalCb.encoder : baseCb.encoder;
+    }
+
+    private static long measureSampleEncodedBits(HopeEncoder enc, byte[][] samples, int sampleCount) {
+        long bits = 0L;
+        int[] tokBuf = new int[512];
+        int[] rc = enc.rankCodes;
+        int endRank = ~enc.almNodeChildOff[enc.almRootNode[END_SYM]];
+        int endBits = rc[endRank] >>> 24;
+        for (int si = 0; si < sampleCount; si++) {
+            byte[] s = samples[si];
+            if (s.length + 2 > tokBuf.length) tokBuf = new int[Math.max(s.length + 2, tokBuf.length << 1)];
+            int tc = tokenizeSample(s, s.length, enc, tokBuf);
+            for (int ti = 0; ti < tc; ti++) {
+                bits += (rc[tokBuf[ti]] >>> 24);
+            }
+            bits += endBits;
+        }
+        return bits;
     }
 
     /**

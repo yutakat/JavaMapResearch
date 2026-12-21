@@ -1049,9 +1049,11 @@ public final class StringArenaArtMap<V> extends AbstractMap<String, V> {
             collectHopeStats(root, byteFreqs, null, null, null, false);
             return HopeEncoder.trainSingleCharFromHistogram(byteFreqs, allFastAscii);
         }
-        if (mode == HopeEncoder.Mode.OPT_HOPE || mode == HopeEncoder.Mode.OPT_HOPE_12) {
-            int maxSampleBytes = (mode == HopeEncoder.Mode.OPT_HOPE_12) ? (128 * 1024) : (64 * 1024);
-            int step = Math.max(1, size / 2048);
+        if (mode == HopeEncoder.Mode.OPT_HOPE || mode == HopeEncoder.Mode.OPT_HOPE_12
+                || mode == HopeEncoder.Mode.ONPAIR16_HOPE) {
+            int maxSampleBytes = (mode == HopeEncoder.Mode.ONPAIR16_HOPE) ? (256 * 1024)
+                    : (mode == HopeEncoder.Mode.OPT_HOPE_12 ? (128 * 1024) : (64 * 1024));
+            int step = Math.max(1, size / (mode == HopeEncoder.Mode.ONPAIR16_HOPE ? 4096 : 2048));
             byte[][] samples = new byte[Math.min(size, 4096)][];
             int[] state = new int[]{0, 0, 0}; // [seen, sampleCount, sampleBytes]
             forEachRawBytes((raw, rawLen, val) -> {
@@ -1064,7 +1066,9 @@ public final class StringArenaArtMap<V> extends AbstractMap<String, V> {
                     state[2] += rawLen;
                 }
             });
-            return HopeEncoder.trainOptHopeFromSamples(samples, state[1], byteFreqs, allFastAscii, mode);
+            return (mode == HopeEncoder.Mode.ONPAIR16_HOPE)
+                    ? HopeEncoder.trainOnPair16HopeFromSamples(samples, state[1], byteFreqs, allFastAscii)
+                    : HopeEncoder.trainOptHopeFromSamples(samples, state[1], byteFreqs, allFastAscii, mode);
         }
         java.util.ArrayList<HopeEncoder.SeedPrefix> seeds = new java.util.ArrayList<>(128);
         int sufCap = Math.min(size, 2048);
