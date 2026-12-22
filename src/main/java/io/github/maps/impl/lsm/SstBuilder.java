@@ -34,6 +34,7 @@ final class SstBuilder {
             byte[][] vals,
             int count,
             int bloomBitsPerKey,
+            LsmConfig.FilterType filterType,
             LsmConfig.ArchiveCompression archiveCompression,
             BufferPool pool,
             IntSupplier pageAllocator,
@@ -46,20 +47,33 @@ final class SstBuilder {
         // Train suffix-only HOPE encoder for bottom-level archive if configured and keys are fast-ASCII
         HopeEncoder suffixEncoder = null;
         if (level >= 2 && archiveCompression != LsmConfig.ArchiveCompression.RAW && count >= 4 && allFastAscii(keys, count)) {
-            HopeEncoder.Mode mode = (archiveCompression == LsmConfig.ArchiveCompression.SUFFIX_HOPE_ALM)
-                    ? HopeEncoder.Mode.ALM
-                    : HopeEncoder.Mode.SINGLE_CHAR;
+            HopeEncoder.Mode mode = switch (archiveCompression) {
+                case SUFFIX_HOPE_SC -> HopeEncoder.Mode.SINGLE_CHAR;
+                case SUFFIX_HOPE_ALM -> HopeEncoder.Mode.ALM;
+                case SUFFIX_OPT_HOPE -> HopeEncoder.Mode.OPT_HOPE;
+                case SUFFIX_OPT_HOPE_12 -> HopeEncoder.Mode.OPT_HOPE_12;
+                case SUFFIX_ONPAIR16_HOPE -> HopeEncoder.Mode.ONPAIR16_HOPE;
+                case RAW -> throw new IllegalStateException();
+            };
             suffixEncoder = trainArchiveSuffixEncoder(keys, count, mode);
         }
 
-        // Build Bloom filter and count tombstones
-        LsmBloomFilter bloom = LsmBloomFilter.create(count, bloomBitsPerKey);
+        // Build per-SSTable filter (Bloom or SuRF) and count tombstones
         int tombstones = 0;
         for (int i = 0; i < count; i++) {
-            bloom.add(keys[i], 0, keys[i].length);
             if (vals[i] == null) {
                 tombstones++;
             }
+        }
+        LsmFilter filter;
+        if (filterType == LsmConfig.FilterType.BLOOM) {
+            LsmBloomFilter bf = LsmBloomFilter.create(count, bloomBitsPerKey);
+            for (int i = 0; i < count; i++) {
+                bf.add(keys[i], 0, keys[i].length);
+            }
+            filter = bf;
+        } else {
+            filter = LsmSurfFilter.build(keys, count, filterType);
         }
 
         // Partition sorted entries into greedily packed ~98%-full 4 KiB SstDataPage blocks
@@ -94,10 +108,10 @@ final class SstBuilder {
         byte[] minKey = keys[0].clone();
         byte[] maxKey = keys[count - 1].clone();
 
-        // Serialize metadata blob (Bloom + FenceIndex + optional HopeEncoder) into chained blob pages
+        // Serialize metadata blob (Filter + FenceIndex + optional HopeEncoder) into chained blob pages
         SstTable temp = new SstTable(
                 id, level, SlottedPage.NO_PAGE, count, tombstones,
-                minKey, maxKey, bloom, index, suffixEncoder, new int[0]);
+                minKey, maxKey, filter, index, suffixEncoder, new int[0]);
         byte[] blob = temp.serializeMetaBlob();
 
         int chunkCap = pageSize - SstTable.BLOB_HEADER_SIZE;
@@ -129,7 +143,7 @@ final class SstBuilder {
 
         return new SstTable(
                 id, level, blobPageIds[0], count, tombstones,
-                minKey, maxKey, bloom, index, suffixEncoder, blobPageIds);
+                minKey, maxKey, filter, index, suffixEncoder, blobPageIds);
     }
 
     /**
@@ -263,38 +277,32 @@ final class SstBuilder {
     }
 
     /**
-     * Trains a suffix-only {@link HopeEncoder} on contiguous 64-key sorted windows sampled
-     * uniformly across the compaction stream so the training LCP matches real 4 KiB SST blocks.
+     * Trains a suffix-only {@link HopeEncoder} on uniformly sampled sorted keys with their
+     * local block LCP stripped (matching real 4 KiB ~128-key SSTable blocks) so multi-char
+     * HOPE modes ({@code ALM}, {@code OPT_HOPE}, {@code OPT_HOPE_12}, {@code ONPAIR16_HOPE})
+     * spend 100% of their symbol budget on actual post-LCP suffixes.
      */
     private static HopeEncoder trainArchiveSuffixEncoder(byte[][] keys, int count, HopeEncoder.Mode mode) {
         final int maxSamples = 4096;
-        final int windowSize = 64;
-        String[] suffixes = new String[Math.min(count, maxSamples)];
-        int outIdx = 0;
+        int sampleCount = Math.min(count, maxSamples);
+        String[] suffixes = new String[sampleCount];
+        int halfSpan = Math.min(64, Math.max(1, count / 64));
 
-        if (count <= maxSamples) {
-            for (int wStart = 0; wStart < count; wStart += windowSize) {
-                int wEnd = Math.min(count, wStart + windowSize);
-                int pLen = (wEnd - wStart >= 2) ? lcp(keys[wStart], keys[wEnd - 1]) : 0;
-                for (int i = wStart; i < wEnd; i++) {
-                    suffixes[outIdx++] = new String(
-                            keys[i], pLen, keys[i].length - pLen, StandardCharsets.ISO_8859_1);
-                }
+        for (int s = 0; s < sampleCount; s++) {
+            int idx = (sampleCount == count) ? s : (int) (((long) s * (count - 1)) / (sampleCount - 1));
+            int lo = Math.max(0, idx - halfSpan);
+            int hi = Math.min(count - 1, idx + halfSpan);
+            int pLen = (hi > lo) ? lcp(keys[lo], keys[hi]) : 0;
+            // Fallback to immediate neighbor LCP if [lo..hi] straddles a prefix boundary
+            if (pLen == 0 && count >= 2) {
+                int leftLcp = (idx > 0) ? lcp(keys[idx - 1], keys[idx]) : 0;
+                int rightLcp = (idx + 1 < count) ? lcp(keys[idx], keys[idx + 1]) : 0;
+                pLen = Math.max(leftLcp, rightLcp);
             }
-        } else {
-            int numWindows = maxSamples / windowSize;
-            int stride = Math.max(windowSize, (count - windowSize) / Math.max(1, numWindows - 1));
-            for (int w = 0; w < numWindows && outIdx < maxSamples; w++) {
-                int wStart = Math.min(w * stride, count - windowSize);
-                int wEnd = Math.min(count, wStart + windowSize);
-                int pLen = lcp(keys[wStart], keys[wEnd - 1]);
-                for (int i = wStart; i < wEnd && outIdx < maxSamples; i++) {
-                    suffixes[outIdx++] = new String(
-                            keys[i], pLen, keys[i].length - pLen, StandardCharsets.ISO_8859_1);
-                }
-            }
+            suffixes[s] = new String(
+                    keys[idx], pLen, keys[idx].length - pLen, StandardCharsets.ISO_8859_1);
         }
-        return HopeEncoder.train(suffixes, outIdx, mode, true);
+        return HopeEncoder.train(suffixes, sampleCount, mode, true);
     }
 
     private static int lcp(byte[] a, byte[] b) {

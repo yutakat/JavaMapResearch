@@ -1,5 +1,6 @@
 import Lsm.Levels
 import Lsm.Bloom
+import Lsm.Surf
 
 namespace Lsm.Tests
 
@@ -25,5 +26,8 @@ example : dropTombstones (mergeRuns runNew runOld) = [(k2, .val 20), (k3, .val 3
 #print axioms Lsm.compactBottom_preserves_external
 #print axioms Lsm.bloom_no_false_negatives
 #print axioms Lsm.lookupRunWithBloom_eq
+#print axioms Lsm.surf_point_no_false_negatives
+#print axioms Lsm.lookupRunWithSurf_eq
+#print axioms Lsm.surf_range_no_false_negatives
 
 end Lsm.Tests

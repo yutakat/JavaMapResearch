@@ -35,7 +35,7 @@ final class SstTable {
     /** Identity sentinel returned by {@link #lookupBytes} when a key maps to a tombstone. */
     static final byte[] TOMBSTONE_BYTES = new byte[0];
 
-    private static final int SST_MAGIC = 0x53535431; // "SST1"
+    private static final int SST_MAGIC = 0x53535432; // "SST2" (tagged LsmFilter: Bloom or SuRF)
 
     final int id;
     final int level;
@@ -44,7 +44,7 @@ final class SstTable {
     final int tombstoneCount;
     final byte[] minKey;
     final byte[] maxKey;
-    final LsmBloomFilter bloom;
+    final LsmFilter filter;
     final SstFenceIndex index;
     final HopeEncoder suffixEncoder; // null for raw L0/L1, non-null for suffix-HOPE L_max
     final int[] metaBlobPageIds;
@@ -57,7 +57,7 @@ final class SstTable {
             int tombstoneCount,
             byte[] minKey,
             byte[] maxKey,
-            LsmBloomFilter bloom,
+            LsmFilter filter,
             SstFenceIndex index,
             HopeEncoder suffixEncoder,
             int[] metaBlobPageIds) {
@@ -68,10 +68,20 @@ final class SstTable {
         this.tombstoneCount = tombstoneCount;
         this.minKey = minKey;
         this.maxKey = maxKey;
-        this.bloom = bloom;
+        this.filter = filter;
         this.index = index;
         this.suffixEncoder = suffixEncoder;
         this.metaBlobPageIds = metaBlobPageIds;
+    }
+
+    boolean mightContainRange(byte[] fromInclusive, byte[] toExclusive) {
+        if (fromInclusive != null && Arrays.compareUnsigned(fromInclusive, maxKey) > 0) {
+            return false;
+        }
+        if (toExclusive != null && Arrays.compareUnsigned(toExclusive, minKey) <= 0) {
+            return false;
+        }
+        return filter.mightContainRange(fromInclusive, toExclusive);
     }
 
     int dataBlockCount() {
@@ -105,7 +115,7 @@ final class SstTable {
                 || Arrays.compareUnsigned(key, keyOff, keyOff + keyLen, maxKey, 0, maxKey.length) > 0) {
             return null;
         }
-        if (!bloom.mightContain(key, keyOff, keyLen)) {
+        if (!filter.mightContain(key, keyOff, keyLen)) {
             return null;
         }
         int blockPid = index.locateBlockPageId(key, keyOff, keyLen);
@@ -139,7 +149,7 @@ final class SstTable {
                 || Arrays.compareUnsigned(key, keyOff, keyOff + keyLen, maxKey, 0, maxKey.length) > 0) {
             return null;
         }
-        if (!bloom.mightContain(key, keyOff, keyLen)) {
+        if (!filter.mightContain(key, keyOff, keyLen)) {
             return null;
         }
         int blockPid = index.locateBlockPageId(key, keyOff, keyLen);
@@ -162,9 +172,9 @@ final class SstTable {
         }
     }
 
-    /** Serializes this SSTable's descriptor (Bloom + FenceIndex + optional HopeEncoder) to bytes. */
+    /** Serializes this SSTable's descriptor (Filter + FenceIndex + optional HopeEncoder) to bytes. */
     byte[] serializeMetaBlob() {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(bloom.serializedSizeBytes() + 1024);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(filter.serializedSizeBytes() + 1024);
         try (DataOutputStream out = new DataOutputStream(baos)) {
             out.writeInt(SST_MAGIC);
             out.writeInt(id);
@@ -175,7 +185,7 @@ final class SstTable {
             out.write(minKey);
             out.writeInt(maxKey.length);
             out.write(maxKey);
-            bloom.writeTo(out);
+            filter.writeWithTag(out);
             index.writeTo(out);
             if (suffixEncoder != null) {
                 byte[] hopeBytes = suffixEncoder.toBytes();
@@ -235,7 +245,7 @@ final class SstTable {
             int maxLen = in.readInt();
             byte[] maxKey = new byte[maxLen];
             in.readFully(maxKey);
-            LsmBloomFilter bloom = LsmBloomFilter.readFrom(in);
+            LsmFilter filter = LsmFilter.readWithTag(in);
             SstFenceIndex index = SstFenceIndex.readFrom(in);
             int hopeLen = in.readInt();
             HopeEncoder suffixEncoder = null;
@@ -246,7 +256,7 @@ final class SstTable {
             }
             return new SstTable(
                     id, level, metaHeadPageId, entryCount, tombstoneCount,
-                    minKey, maxKey, bloom, index, suffixEncoder, exactBlobPids);
+                    minKey, maxKey, filter, index, suffixEncoder, exactBlobPids);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to deserialize SSTable metadata", e);
         }

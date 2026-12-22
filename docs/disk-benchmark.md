@@ -5,7 +5,7 @@ This report documents the shared paged storage layer, Lean 4 formal verification
 1. **`BPLUS_TREE`** ([`BPlusTreeDiskMap.java`](../src/main/java/io/github/maps/impl/bptree/BPlusTreeDiskMap.java), [`BPlusTreeEngine.java`](../src/main/java/io/github/maps/impl/bptree/BPlusTreeEngine.java)) — Standard On-Disk B+-Tree over 4 KiB slotted pages (`SlottedPage`), doubly-linked leaves, split/borrow/merge/root-collapse, free-page reuse, and CRC32-verified meta page.
 2. **`ROART`** ([`RoartDiskMap.java`](../src/main/java/io/github/maps/impl/roart/RoartDiskMap.java), [`RoartEngine.java`](../src/main/java/io/github/maps/impl/roart/RoartEngine.java)) — Faithful On-Disk ROART (Ma et al., USENIX ATC 2021): paged-slab `Node4/16/48/256` with full path compression, 64-entry SWAR-fingerprinted unsorted `LeafArray` pages (`RoartLeafArrayPage`), and compact `SingleLeaf` slots.
 3. **`HYBRID_ART`** ([`HybridArtDiskMap.java`](../src/main/java/io/github/maps/impl/hybridart/HybridArtDiskMap.java), [`HybridArtEngine.java`](../src/main/java/io/github/maps/impl/hybridart/HybridArtEngine.java)) — Hybrid Disk-ART / On-Disk ArtWormhole: tiny paged-slab **Path-Compressed Anchor ART** (indexing only `~N/120` leaf anchors with 256-bit O(1) predecessor bitmaps on `Node48/256`) paired with **4 KiB per-leaf LCP prefix-compressed doubly-linked sorted leaves** ([`PrefixLeafPage.java`](../src/main/java/io/github/maps/impl/hybridart/PrefixLeafPage.java)) and optional **suffix-only HOPE compression** (`SUFFIX_HOPE_SC` / `SUFFIX_HOPE_ALM`).
-4. **`LSM_TREE`** ([`LsmDiskMap.java`](../src/main/java/io/github/maps/impl/lsm/LsmDiskMap.java), [`LsmEngine.java`](../src/main/java/io/github/maps/impl/lsm/LsmEngine.java)) — Single-file paged Leveled On-Disk LSM-Tree: zero-allocation `SliceProbe` MemTable, ~98%-full immutable raw LCP upper SSTables (L0/L1), prefix-stripped radix-accelerated fence index ([`SstFenceIndex.java`](../src/main/java/io/github/maps/impl/lsm/SstFenceIndex.java)), 10-bit per-SSTable Kirsch-Mitzenmacher Bloom filters ([`LsmBloomFilter.java`](../src/main/java/io/github/maps/impl/lsm/LsmBloomFilter.java)), and an auto-trained **`SUFFIX_HOPE_ALM` / `SUFFIX_HOPE_SC` bottom archive (`L_max`)** with automatic `RAW` fallback for integer/binary keys.
+4. **`LSM_TREE`** ([`LsmDiskMap.java`](../src/main/java/io/github/maps/impl/lsm/LsmDiskMap.java), [`LsmEngine.java`](../src/main/java/io/github/maps/impl/lsm/LsmEngine.java)) — Single-file paged Leveled On-Disk LSM-Tree: zero-allocation `SliceProbe` MemTable, ~98%-full immutable raw LCP upper SSTables (L0/L1), prefix-stripped radix-accelerated fence index ([`SstFenceIndex.java`](../src/main/java/io/github/maps/impl/lsm/SstFenceIndex.java)), pluggable per-SSTable filter (**10-bit Bloom** [`LsmBloomFilter.java`](../src/main/java/io/github/maps/impl/lsm/LsmBloomFilter.java) or path-compressed LOUDS-Sparse **SuRF** [`LsmSurfFilter.java`](../src/main/java/io/github/maps/impl/lsm/LsmSurfFilter.java): `SURF_BASE`, `SURF_HASH`, `SURF_REAL`, `SURF_MIXED`), and an auto-trained **suffix-only HOPE bottom archive (`L_max`)** supporting `SUFFIX_HOPE_SC`, `SUFFIX_HOPE_ALM`, `SUFFIX_OPT_HOPE`, `SUFFIX_OPT_HOPE_12`, and `SUFFIX_ONPAIR16_HOPE` (with automatic `RAW` fallback for integer/binary keys).
 
 > See [`docs/benchmark.md`](benchmark.md) for the in-memory 13-way report, [`docs/long-text-benchmark.md`](long-text-benchmark.md) for in-memory prefix/HOPE studies, and [`docs/concurrent-benchmark.md`](concurrent-benchmark.md) for 8-thread concurrent maps.
 
@@ -29,7 +29,7 @@ All four on-disk models build with **0 errors, 0 warnings, 0 `sorry`s**, using o
 | **`BPLUS_TREE`** | [`formal/bptree/`](../formal/bptree/) | 14 | `encodeInt32_order_preserving`, `lookup_eq_flatten`, `flatten_sorted`, `splitLeaf_preserves_wf`, `splitInternal_preserves_wf`, `mergeLeaves_preserves_wf`, `borrowFromRightLeaf_preserves_wf`, `mergeInternals_preserves_wf`, `collapseRoot_preserves_wf`, `PagePool.{alloc_wf, freePage_wf, alloc_reuses_free}` |
 | **`ROART`** | [`formal/roart/`](../formal/roart/) | 12 | `swarHasZeroByte_lane0`, `makeTag_ne_zero`, `lookup_eq_flatten`, `promoteSingle_preserves_lookup`, `splitLeafArray_preserves_lookup`, `prefixSplit_preserves_lookup`, `prune_upper_bound_sound` |
 | **`HYBRID_ART`** | [`formal/hybridart/`](../formal/hybridart/) | 10 | `lexCmp_append_left`, `PrefixLeaf.lookup_eq_decode`, `PrefixLeaf.sorted_iff_decode_sorted`, `PrefixLeaf.shrinkPrefix_preserves_{decode,sorted}`, `PrefixLeaf.lookupSuffixEncoded_eq_decode`, `PrefixLeaf.encodeSuffixes_sorted_iff`, `lookupByFloor_eq_flatten`, `mergeLeaves_preserves_chain` |
-| **`LSM_TREE`** | [`formal/lsm/`](../formal/lsm/) | 10 | `mergeRuns_sorted`, `lookupRun_mergeRuns`, `compactAdjacent_preserves_lookup`, `compactBottom_preserves_external`, `bloom_no_false_negatives`, `lookupRunWithBloom_eq` |
+| **`LSM_TREE`** | [`formal/lsm/`](../formal/lsm/) | 12 | `mergeRuns_sorted`, `lookupRun_mergeRuns`, `compactAdjacent_preserves_lookup`, `compactBottom_preserves_external`, `bloom_no_false_negatives`, `lookupRunWithBloom_eq`, `surf_point_no_false_negatives`, `lookupRunWithSurf_eq`, `surf_range_no_false_negatives` |
 
 ---
 
@@ -139,21 +139,63 @@ Java 25 FFM `MmapPageStore` cuts cache-miss `getHit` latency by **2.0×–2.5×*
 
 ---
 
-## 5. When to Choose Each On-Disk Structure
+## 5. SuRF vs. Bloom Filter & OptHOPE / OnPair16-HOPE Archive Study (`DiskLsmSurfHopeBenchmark`)
+
+Evaluates our path-compressed LOUDS-Sparse **SuRF** ([`LsmSurfFilter.java`](../src/main/java/io/github/maps/impl/lsm/LsmSurfFilter.java), formally proven zero-false-negative for both point and half-open `[lo, hi)` range queries in [`formal/lsm/Lsm/Surf.lean`](../formal/lsm/Lsm/Surf.lean)) against the 10-bit Bloom filter, alongside the newly added `OPT_HOPE`, `OPT_HOPE_12`, and `ONPAIR16_HOPE` suffix encoders on `N = 65,536` `URL`s (`4 KiB` pages, `MMAP`).
+
+### 5.1 Suffix-HOPE Variants on `HYBRID_ART` & `LSM_TREE` (`N = 65,536` URLs, Filter = `BLOOM`)
+
+| Structure + Suffix-HOPE Mode | Total Pages | Disk Size | Bytes / Entry | vs. B+-Tree RAW | Dict Size (Pages) |
+|---|---:|---:|---:|---:|---:|
+| `HYBRID_ART` (`SUFFIX_HOPE_SC`) | 635 | 2.48 MB | 39.69 B | 5.26× | external (1 p) |
+| `HYBRID_ART` (`SUFFIX_HOPE_ALM`) | 562 | 2.20 MB | 35.13 B | 5.94× | external (5 p) |
+| `HYBRID_ART` (`SUFFIX_OPT_HOPE`) | 538 | 2.10 MB | 33.63 B | 6.21× | external (5 p) |
+| `HYBRID_ART` (`SUFFIX_OPT_HOPE_12`) | 535 | 2.09 MB | 33.44 B | 6.24× | external (12 p) |
+| **`HYBRID_ART` (`SUFFIX_ONPAIR16_HOPE`)** | **534** | **2.09 MB** | **33.38 B** | **6.25×** | external (18 p) |
+| `LSM_TREE` (`RAW` archive) | 556 | 2.17 MB | 34.75 B | 6.01× | 0 p |
+| `LSM_TREE` (`SUFFIX_HOPE_SC` archive) | 430 | 1.68 MB | 26.88 B | 7.77× | 1 p |
+| **`LSM_TREE` (`SUFFIX_HOPE_ALM` archive)** | **381** | **1.49 MB** | **23.81 B** | **8.76×** | 5 p |
+| `LSM_TREE` (`SUFFIX_OPT_HOPE` archive) | 389 | 1.52 MB | 24.31 B | 8.58× | 5 p |
+| `LSM_TREE` (`SUFFIX_OPT_HOPE_12` archive) | 397 | 1.55 MB | 24.81 B | 8.41× | 12 p |
+| `LSM_TREE` (`SUFFIX_ONPAIR16_HOPE` archive) | 393 | 1.54 MB | 24.56 B | 8.50× | 18 p* |
+
+*\*On `HYBRID_ART`, `ONPAIR16_HOPE` sets a new dynamic record of **534 pages (`33.38 B/ent`)** — 28 pages smaller and 1.34× faster to build (`427` vs `572 ms`) than `ALM`. On `LSM_TREE`, the serialized dictionary is embedded inside the SSTable file: `ONPAIR16_HOPE`'s data blocks alone are slightly smaller than `ALM` (~350 vs ~351 pages), while its 2,047-symbol dictionary adds 18 fixed pages (13 more than `ALM`'s 5 pages), making `ALM` (`381` pages = **23.81 B/ent**) smallest at `65k` and `ONPAIR16_HOPE` / `OPT_HOPE` increasingly advantageous at `N >= 256k`.*
+
+### 5.2 Bloom vs. SuRF: Disk I/O Elimination & JMH Latency (`LSM SUFFIX_OPT_HOPE`, `N = 65,536` URLs, `64p` Evicting Pool)
+
+`emptyRangeScan` queries all revisions of a non-existent document ID (`[<prefix><docId>-0000/rev-00, <prefix><docId>-ffff/rev-99)`). Disk reads are measured on a cold 16-page `FILE_CHANNEL` pool (4,096 point misses, 1,024 empty range queries); latencies are JMH `-prof gc` on `MMAP` (`64p` pool):
+
+| FilterType | Total Pages | Bytes/Ent | Pt-Miss Reads (/4,096) | Empty-Range Reads (/1,024) | Empty-Range FPR | `getMiss` (`64p`) | `emptyRangeScan` (`64p`) | `getHit` (`64p`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`BLOOM`** (10 bpk) | **389** | **24.31 B** | 39 (0.95%) | 985 | 100.0% | **295 ns** (`0 B`) | 2,054 ns (`437 B`) | **1,518 ns** (`16 B`) |
+| `SURF_BASE` (0b suf) | 398 (+9 p) | 24.88 B | 1,096 (26.8%) | 284 | 28.4% | 804 ns (`0 B`) | 1,248 ns (`361 B`) | 1,805 ns (`16 B`) |
+| **`SURF_HASH`** (8b hash) | 414 (+25 p) | 25.88 B | **3 (0.07%)** | 283 | 28.4% | **458 ns** (`0 B`) | 1,277 ns (`361 B`) | 1,934 ns (`16 B`) |
+| **`SURF_REAL`** (8b real) | 414 (+25 p) | 25.88 B | 73 (1.78%) | **20** | **2.15%** | 468 ns (`0 B`) | **664 ns** (`335 B`) | 1,781 ns (`16 B`) |
+| **`SURF_MIXED`** (4h+4r) | 414 (+25 p) | 25.88 B | **36 (0.88%)** | **152** | **15.3%** | 485 ns (`0 B`) | 997 ns (`346 B`) | 1,928 ns (`16 B`) |
+
+### Key SuRF Engineering Insights
+- **45× fewer disk reads & 3.10× faster `emptyRangeScan` with `SURF_REAL`**: On realistic empty document-revision range queries, Bloom filters must pin and search a disk block on 100% of queries (`985` disk reads, `2,054 ns`), whereas **`SURF_REAL`** rejects **97.85% of empty ranges in RAM** (`20` disk reads — **49× fewer** — and **`664 ns`**, **3.10× faster** even on warm OS-cached `MMAP`!).
+- **13× fewer point-miss disk reads with `SURF_HASH`**: `SURF_HASH` achieves **0.07% point FPR** (`3` disk reads out of 4,096 misses vs. 10-bit Bloom's `39` reads / `0.95%` FPR) while ALSO cutting empty-range disk reads **3.5×**, costing only `+1.56 B/ent` (`25` pages across 65,536 URLs).
+- **O(1) RAM `nodeStart[]` optimization (`2.5×` SuRF speedup)**: Keeping the on-disk serialization 100% compact LOUDS-Sparse (`isLoudsBits`, 1 bit/edge) while decoding `int[] nodeStart` once on load eliminates all runtime `select1` loops, slashing `SURF_HASH` `getMiss` from `1,154 ns → 458 ns` and `SURF_REAL` `emptyRangeScan` from `1,320 ns → 664 ns`.
+
+---
+
+## 6. When to Choose Each On-Disk Structure
 
 | Workload Profile | Recommended Variant | Why |
 |---|---|---|
 | **General-purpose mutable ordered KV (integers & short strings)** | **`HYBRID_ART`** or **`BPLUS_TREE`** | Fastest mutable `getHit` (`296–536 ns` `INT`), fast in-place `putUpdate` (`412–808 ns`), and `1.5–5.2 µs` `rangeScan64`. |
 | **Mutable URL / path / hierarchical string index** | **`HYBRID_ART` (`RAW` or `SUFFIX_HOPE_SC`)** | **4.0×–5.3× smaller** than B+-Tree with ~1 µs in-place updates and `4.7 µs` raw range scans. |
-| **Read-heavy / miss-heavy / space-critical URL & text archive** | **`LSM_TREE` (`SUFFIX_HOPE_ALM`)** | **8.47× smaller** than B+-Tree (**24.6 B/ent**), **3.3×–5.3× faster** `getMiss` (`277 ns`), and faster evicting `getHit` than raw `HYBRID_ART`. |
+| **Read-heavy / miss-heavy / space-critical URL & text archive** | **`LSM_TREE` (`SUFFIX_HOPE_ALM`/`OPT_HOPE` + `BLOOM` or `SURF_HASH`)** | **8.76× smaller** than B+-Tree (**23.81 B/ent**), **3.3×–5.3× faster** `getMiss` (`277–295 ns` Bloom; `0.07%` FPR `SURF_HASH`), and faster evicting `getHit` than raw `HYBRID_ART`. |
+| **Sparse / empty range-query-heavy LSM workloads** | **`LSM_TREE` (`SURF_REAL` or `SURF_MIXED`)** | Eliminates **97.85%** of empty-range disk reads (**49× fewer reads**, **3.10× faster** `emptyRangeScan` than Bloom) for `+1.56 B/ent`. |
 | **Short-prefix / disjoint-miss string lookups with ample space** | **`ROART`** | Fastest warm `STRING` hits (`438 ns`) and prefix-diverging misses (`71 ns`), at the cost of high page fragmentation and slower range scans. |
 
 ---
 
-## 6. Reproducing These Results
+## 7. Reproducing These Results
 
 ```bash
-# Build shaded benchmark uber-jar and run all 190 JUnit 5 tests
+# Build shaded benchmark uber-jar and run all JUnit 5 tests
 mvn clean package
 
 # 4-way INTEGER / STRING benchmark (FileChannel vs. FFM Mmap, warm 4096p vs. evicting 64p)
@@ -161,6 +203,9 @@ java --add-modules jdk.incubator.vector -jar target/benchmarks.jar DiskBPlusTree
 
 # URL compression benchmark (B+-Tree / ROART / Hybrid Disk-ART / LSM-Tree × RAW / HOPE / Suffix-HOPE)
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar DiskUrlHopeBenchmark -prof gc
+
+# LSM SuRF vs. Bloom & OptHOPE / OnPair16-HOPE archive benchmark (incl. emptyRangeScan)
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar DiskLsmSurfHopeBenchmark -prof gc
 
 # Verify all 4 on-disk Lean 4 formal models
 for m in bptree roart hybridart lsm; do (cd formal/$m && lake build); done

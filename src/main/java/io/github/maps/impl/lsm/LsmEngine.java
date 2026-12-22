@@ -113,6 +113,7 @@ public final class LsmEngine implements OrderedByteStore {
     private final int maxValueLength;
     private final LsmConfig config;
     private final LsmConfig.ArchiveCompression archiveCompression;
+    private final LsmConfig.FilterType filterType;
 
     // Persisted manifest state
     private int totalPages;
@@ -164,9 +165,12 @@ public final class LsmEngine implements OrderedByteStore {
 
         if (store.pageCount() == 0) {
             this.archiveCompression = config.archiveCompression();
+            this.filterType = config.filterType();
             initNewStore();
         } else {
-            this.archiveCompression = loadExistingStore();
+            int loadedModes = loadExistingStore();
+            this.archiveCompression = LsmConfig.ArchiveCompression.values()[loadedModes & 0xFFFF];
+            this.filterType = LsmConfig.FilterType.values()[(loadedModes >>> 16) & 0xFFFF];
         }
     }
 
@@ -191,12 +195,12 @@ public final class LsmEngine implements OrderedByteStore {
         writeManifestPage();
     }
 
-    private LsmConfig.ArchiveCompression loadExistingStore() {
+    private int loadExistingStore() {
         int frame = pool.pin(MANIFEST_PAGE_ID);
         int l1MetaPid;
         int lMaxMetaPid;
         int[] l0MetaPids;
-        LsmConfig.ArchiveCompression persistedComp;
+        int packedModes;
         try {
             byte[] page = pool.frameData(frame);
             int magic = SlottedPage.getInt(page, OFF_MAGIC);
@@ -221,12 +225,17 @@ public final class LsmEngine implements OrderedByteStore {
             this.freeListHead = SlottedPage.getInt(page, OFF_FREE_LIST_HEAD);
             this.freePageCount = SlottedPage.getInt(page, OFF_FREE_PAGE_COUNT);
             this.nextSstId = SlottedPage.getInt(page, OFF_NEXT_SST_ID);
-            int compOrd = SlottedPage.getInt(page, OFF_ARCHIVE_COMP);
-            LsmConfig.ArchiveCompression[] vals = LsmConfig.ArchiveCompression.values();
-            if (compOrd < 0 || compOrd >= vals.length) {
+            packedModes = SlottedPage.getInt(page, OFF_ARCHIVE_COMP);
+            int compOrd = packedModes & 0xFFFF;
+            int filterOrd = (packedModes >>> 16) & 0xFFFF;
+            LsmConfig.ArchiveCompression[] cVals = LsmConfig.ArchiveCompression.values();
+            if (compOrd < 0 || compOrd >= cVals.length) {
                 throw new IllegalStateException("Invalid archive compression ordinal: " + compOrd);
             }
-            persistedComp = vals[compOrd];
+            LsmConfig.FilterType[] fVals = LsmConfig.FilterType.values();
+            if (filterOrd < 0 || filterOrd >= fVals.length) {
+                throw new IllegalStateException("Invalid filter type ordinal: " + filterOrd);
+            }
             this.liveEntryCount = getLong(page, OFF_LIVE_COUNT);
             l1MetaPid = SlottedPage.getInt(page, OFF_L1_META_PAGE);
             lMaxMetaPid = SlottedPage.getInt(page, OFF_LMAX_META_PAGE);
@@ -248,7 +257,7 @@ public final class LsmEngine implements OrderedByteStore {
         }
         this.l1Run = (l1MetaPid == SlottedPage.NO_PAGE) ? null : SstTable.loadFromPages(pool, l1MetaPid);
         this.lMaxRun = (lMaxMetaPid == SlottedPage.NO_PAGE) ? null : SstTable.loadFromPages(pool, lMaxMetaPid);
-        return persistedComp;
+        return packedModes;
     }
 
     private void writeManifestPage() {
@@ -263,7 +272,8 @@ public final class LsmEngine implements OrderedByteStore {
             SlottedPage.putInt(page, OFF_FREE_LIST_HEAD, freeListHead);
             SlottedPage.putInt(page, OFF_FREE_PAGE_COUNT, freePageCount);
             SlottedPage.putInt(page, OFF_NEXT_SST_ID, nextSstId);
-            SlottedPage.putInt(page, OFF_ARCHIVE_COMP, archiveCompression.ordinal());
+            SlottedPage.putInt(page, OFF_ARCHIVE_COMP,
+                    (filterType.ordinal() << 16) | (archiveCompression.ordinal() & 0xFFFF));
             putLong(page, OFF_LIVE_COUNT, liveEntryCount);
             SlottedPage.putInt(page, OFF_L1_META_PAGE, (l1Run == null) ? SlottedPage.NO_PAGE : l1Run.metaHeadPageId);
             SlottedPage.putInt(page, OFF_LMAX_META_PAGE, (lMaxRun == null) ? SlottedPage.NO_PAGE : lMaxRun.metaHeadPageId);
@@ -330,6 +340,14 @@ public final class LsmEngine implements OrderedByteStore {
 
     public int memTableEntryCount() {
         return memTable.size();
+    }
+
+    public LsmConfig.ArchiveCompression archiveCompression() {
+        return archiveCompression;
+    }
+
+    public LsmConfig.FilterType filterType() {
+        return filterType;
     }
 
     public int freePageCount() {
@@ -571,7 +589,7 @@ public final class LsmEngine implements OrderedByteStore {
         if (out > 0) {
             SstTable sst = SstBuilder.build(
                     nextSstId++, 0, keys, vals, out,
-                    config.bloomBitsPerKey(), LsmConfig.ArchiveCompression.RAW,
+                    config.bloomBitsPerKey(), filterType, LsmConfig.ArchiveCompression.RAW,
                     pool, this::allocatePage, hopeScratch);
             l0Runs.add(0, sst);
         }
@@ -598,7 +616,7 @@ public final class LsmEngine implements OrderedByteStore {
         if (merged.count > 0) {
             newL1 = SstBuilder.build(
                     nextSstId++, 1, merged.keys, merged.vals, merged.count,
-                    config.bloomBitsPerKey(), LsmConfig.ArchiveCompression.RAW,
+                    config.bloomBitsPerKey(), filterType, LsmConfig.ArchiveCompression.RAW,
                     pool, this::allocatePage, hopeScratch);
         }
 
@@ -632,7 +650,7 @@ public final class LsmEngine implements OrderedByteStore {
         if (merged.count > 0) {
             newArchive = SstBuilder.build(
                     nextSstId++, 2, merged.keys, merged.vals, merged.count,
-                    config.bloomBitsPerKey(), archiveCompression,
+                    config.bloomBitsPerKey(), filterType, archiveCompression,
                     pool, this::allocatePage, hopeScratch);
         }
 
@@ -651,7 +669,7 @@ public final class LsmEngine implements OrderedByteStore {
      */
     public void compactAll() {
         ensureOpen();
-        List<RunCursor> cursors = openAllCursors(null, false);
+        List<RunCursor> cursors = openAllCursors(null, null, false);
         MergedBatch merged = mergeCursors(cursors, true);
 
         memTable.clear();
@@ -670,7 +688,7 @@ public final class LsmEngine implements OrderedByteStore {
         if (merged.count > 0) {
             lMaxRun = SstBuilder.build(
                     nextSstId++, 2, merged.keys, merged.vals, merged.count,
-                    config.bloomBitsPerKey(), archiveCompression,
+                    config.bloomBitsPerKey(), filterType, archiveCompression,
                     pool, this::allocatePage, hopeScratch);
         }
         writeManifestPage();
@@ -769,7 +787,7 @@ public final class LsmEngine implements OrderedByteStore {
                 && Arrays.compareUnsigned(fromInclusive, toExclusive) >= 0) {
             return;
         }
-        List<RunCursor> cursors = openAllCursors(fromInclusive, false);
+        List<RunCursor> cursors = openAllCursors(fromInclusive, toExclusive, false);
         int nCursors = cursors.size();
         if (nCursors == 0) {
             return;
@@ -847,7 +865,7 @@ public final class LsmEngine implements OrderedByteStore {
     /** Returns {@code [keyCopy, valCopy]} for the smallest live entry strictly greater than {@code afterKey}. */
     byte[][] nextEntryAfter(byte[] afterKey) {
         ensureOpen();
-        List<RunCursor> cursors = openAllCursors(afterKey, afterKey != null);
+        List<RunCursor> cursors = openAllCursors(afterKey, null, afterKey != null);
         int nCursors = cursors.size();
         if (nCursors == 0) {
             return null;
@@ -883,34 +901,42 @@ public final class LsmEngine implements OrderedByteStore {
         }
     }
 
-    private List<RunCursor> openAllCursors(byte[] startKey, boolean strictGreater) {
-        List<RunCursor> cursors = new ArrayList<>(l0Runs.size() + 3);
+    private List<RunCursor> openAllCursors(byte[] startKey, byte[] endKeyExclusive, boolean strictGreater) {
+        List<RunCursor> cursors = null;
         int poolSlot = 0;
         if (!memTable.isEmpty()) {
             MemCursor mc = new MemCursor(startKey, strictGreater);
             if (mc.valid()) {
+                cursors = new ArrayList<>(l0Runs.size() + 3);
                 cursors.add(mc);
             }
         }
         for (int i = 0; i < l0Runs.size(); i++) {
-            SstCursor sc = new SstCursor(l0Runs.get(i), startKey, strictGreater, poolSlot++);
+            SstTable sst = l0Runs.get(i);
+            if (!sst.mightContainRange(startKey, endKeyExclusive)) {
+                continue;
+            }
+            SstCursor sc = new SstCursor(sst, startKey, strictGreater, poolSlot++);
             if (sc.valid()) {
+                if (cursors == null) cursors = new ArrayList<>(l0Runs.size() + 3);
                 cursors.add(sc);
             }
         }
-        if (l1Run != null) {
+        if (l1Run != null && l1Run.mightContainRange(startKey, endKeyExclusive)) {
             SstCursor sc = new SstCursor(l1Run, startKey, strictGreater, poolSlot++);
             if (sc.valid()) {
+                if (cursors == null) cursors = new ArrayList<>(4);
                 cursors.add(sc);
             }
         }
-        if (lMaxRun != null) {
+        if (lMaxRun != null && lMaxRun.mightContainRange(startKey, endKeyExclusive)) {
             SstCursor sc = new SstCursor(lMaxRun, startKey, strictGreater, poolSlot++);
             if (sc.valid()) {
+                if (cursors == null) cursors = new ArrayList<>(2);
                 cursors.add(sc);
             }
         }
-        return cursors;
+        return (cursors == null) ? List.of() : cursors;
     }
 
     private byte[] borrowCursorPageBuf(int slot) {

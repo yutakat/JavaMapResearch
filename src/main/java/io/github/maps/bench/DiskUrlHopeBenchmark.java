@@ -52,7 +52,10 @@ public class DiskUrlHopeBenchmark {
         HOPE_SINGLE_CHAR,
         HOPE_ALM,
         SUFFIX_HOPE_SC,
-        SUFFIX_HOPE_ALM
+        SUFFIX_HOPE_ALM,
+        SUFFIX_OPT_HOPE,
+        SUFFIX_OPT_HOPE_12,
+        SUFFIX_ONPAIR16_HOPE
     }
 
     @Param({"BPLUS_TREE", "ROART", "HYBRID_ART", "LSM_TREE"})
@@ -93,13 +96,26 @@ public class DiskUrlHopeBenchmark {
                 case RAW_UTF8 -> LsmConfig.ArchiveCompression.RAW;
                 case SUFFIX_HOPE_SC, HOPE_SINGLE_CHAR -> LsmConfig.ArchiveCompression.SUFFIX_HOPE_SC;
                 case SUFFIX_HOPE_ALM, HOPE_ALM -> LsmConfig.ArchiveCompression.SUFFIX_HOPE_ALM;
+                case SUFFIX_OPT_HOPE -> LsmConfig.ArchiveCompression.SUFFIX_OPT_HOPE;
+                case SUFFIX_OPT_HOPE_12 -> LsmConfig.ArchiveCompression.SUFFIX_OPT_HOPE_12;
+                case SUFFIX_ONPAIR16_HOPE -> LsmConfig.ArchiveCompression.SUFFIX_ONPAIR16_HOPE;
             };
             LsmConfig cfg = new LsmConfig(4096, bufferPoolPages, storageMode)
                     .withArchiveCompression(archComp);
             this.map = LsmDiskMap.open(tempFile, Codecs.utf8String(), Codecs.int32(), cfg);
-        } else if (compression == KeyCompression.SUFFIX_HOPE_SC || compression == KeyCompression.SUFFIX_HOPE_ALM) {
-            HopeEncoder.Mode m = (compression == KeyCompression.SUFFIX_HOPE_SC)
-                    ? HopeEncoder.Mode.SINGLE_CHAR : HopeEncoder.Mode.ALM;
+        } else if (compression == KeyCompression.SUFFIX_HOPE_SC
+                || compression == KeyCompression.SUFFIX_HOPE_ALM
+                || compression == KeyCompression.SUFFIX_OPT_HOPE
+                || compression == KeyCompression.SUFFIX_OPT_HOPE_12
+                || compression == KeyCompression.SUFFIX_ONPAIR16_HOPE) {
+            HopeEncoder.Mode m = switch (compression) {
+                case SUFFIX_HOPE_SC -> HopeEncoder.Mode.SINGLE_CHAR;
+                case SUFFIX_HOPE_ALM -> HopeEncoder.Mode.ALM;
+                case SUFFIX_OPT_HOPE -> HopeEncoder.Mode.OPT_HOPE;
+                case SUFFIX_OPT_HOPE_12 -> HopeEncoder.Mode.OPT_HOPE_12;
+                case SUFFIX_ONPAIR16_HOPE -> HopeEncoder.Mode.ONPAIR16_HOPE;
+                default -> throw new IllegalStateException();
+            };
             HopeEncoder sufEnc = HopeEncoder.trainSuffixes(present, present.length, m, true);
             HybridArtConfig cfg = new HybridArtConfig(4096, bufferPoolPages, storageMode, sufEnc);
             this.map = HybridArtDiskMap.open(tempFile, Codecs.utf8String(), Codecs.int32(), cfg);

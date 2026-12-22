@@ -11,7 +11,9 @@ import java.io.IOException;
  * false negatives (proven in {@code formal/lsm/Lsm/Bloom.lean}: {@code bloom_no_false_negatives}
  * and {@code lookupRunWithBloom_eq}).
  */
-final class LsmBloomFilter {
+final class LsmBloomFilter implements LsmFilter {
+
+    static final int TAG_BLOOM = 0;
 
     private final int numBits;
     private final int numHashes;
@@ -50,7 +52,8 @@ final class LsmBloomFilter {
         }
     }
 
-    boolean mightContain(byte[] key, int off, int len) {
+    @Override
+    public boolean mightContain(byte[] key, int off, int len) {
         if (numBits == 0) {
             return true;
         }
@@ -69,8 +72,20 @@ final class LsmBloomFilter {
         return true;
     }
 
-    int serializedSizeBytes() {
-        return 12 + words.length * 8;
+    @Override
+    public boolean mightContainRange(byte[] fromInclusive, byte[] toExclusive) {
+        return true; // Bloom filters cannot filter range queries
+    }
+
+    @Override
+    public int serializedSizeBytes() {
+        return 1 + 12 + words.length * 8;
+    }
+
+    @Override
+    public void writeWithTag(DataOutputStream out) throws IOException {
+        out.writeByte(TAG_BLOOM);
+        writeTo(out);
     }
 
     void writeTo(DataOutputStream out) throws IOException {
