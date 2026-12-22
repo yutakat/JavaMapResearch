@@ -7,13 +7,14 @@
 非 JDK データ構造はすべて **形式検証ファースト（Formal-First）パイプライン** で開発しています：
 1. **Lean 4 形式モデル** — コア不変条件、ビットレベル符号化、代数・SWAR 最適化、および並行プロトコルを `sorry` ゼロ・標準公理のみで機械証明します。
 2. **Java 25 実装 & チューニング** — 証明済み設計を、フラットかつキャッシュ効率に優れた `VarHandle` SWAR / BMI2 (`Long.compress`) / `ByteVector` SIMD のゼロアロケーション・ホットパスへと落とし込みます。
-3. **厳密な検証 & 計測** — JUnit 5 コントラクト・ファズ・コーデック・永続化・8スレッド並行ストレステスト（**196 テスト**）、OpenJDK **JOL** による構造・総ヒープメモリ解析、OpenJDK **JMH** によるレイテンシ／スループットおよび GC アロケーション（`-prof gc`）計測（`N = 16` ～ `1,048,576`）。
+3. **厳密な検証 & 計測** — JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8スレッド並行ストレステスト（**217 テスト**）、OpenJDK **JOL** による構造・総ヒープメモリ解析、OpenJDK **JMH** によるレイテンシ／スループットおよび GC アロケーション（`-prof gc`）計測（`N = 16` ～ `1,048,576`）。
 
 > - **13 種フルベンチマーク & JOL 結果（512k / 900k / 1M の L3→DRAM 境界を含む）**: [`docs/benchmark.md`](docs/benchmark.md)
 > - **設計ログ・最適化履歴・不採用実験の記録**: [`docs/experiments.md`](docs/experiments.md)
 > - **充填率（Fill-Factor）実験（Elastic & Funnel の `0.90` vs `0.80` vs `0.75`）**: [`docs/fill-factor-experiment.md`](docs/fill-factor-experiment.md)
 > - **長文テキストのプレフィックス圧縮ベンチマーク（`UUID`, `SFDC_ID18`, `URL`）**: [`docs/long-text-benchmark.md`](docs/long-text-benchmark.md)
 > - **文字列コーデックベンチマーク（`FSST`/`12`, `OptFSST`/`12`, `OptHOPE`, `OnPair`/`16` (+DP), `OnPair16-HOPE` — 22 モード CSR 検証）**: [`docs/codec-benchmark.md`](docs/codec-benchmark.md)
+> - **ワークロード多様性ベンチマーク（Zipf 分布テキスト `ZIPF_TEXT`/`ZIPF_URL`、Zipf($\theta=0.99$) ヒット、早期 vs 終端ミス）**: [`docs/workload-diversity.md`](docs/workload-diversity.md)
 > - **2 階層マップベンチマーク（`Map<String, Map<String, Object>>`）**: [`docs/two-level-benchmark.md`](docs/two-level-benchmark.md)
 > - **並行マップベンチマーク（`ConcurrentSwissHashMap`, `ConcurrentArtOlcMap`, `ArenaConcurrentArtOlcMap` vs. `ConcurrentHashMap` & `ConcurrentSkipListMap`）**: [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)
 > - **オンディスク順序付きマップベンチマーク（`BPlusTreeDiskMap`, `RoartDiskMap`, `HybridArtDiskMap`, `LsmDiskMap` + HOPE/Suffix-HOPE URL 検証）**: [`docs/disk-benchmark.md`](docs/disk-benchmark.md)
@@ -76,6 +77,7 @@
 | `JDK_TREE_MAP` *(順序)* | 40.00 / 40.00 B | 315.9 / 491.7 ns | 363.8 / 141.6 ns | 1,482.8 / 1,492.7 µs | 40 B/op | 23.36 ms (2.62 MB) |
 
 - **オンディスク順序付きマップ（`BPlusTreeDiskMap`, `RoartDiskMap`, `HybridArtDiskMap`, `LsmDiskMap`）**: 単一ファイル共通ページストレージ層（`FileChannel` + Java 25 FFM チャンク `MmapPageStore` + Clock `BufferPool`、全 4 種を `formal/{bptree,roart,hybridart,lsm}/` で形式検証済み）。`65,536` 件の 125B `URL`（`4 KiB` ページ、`MMAP`）において、**`HybridArtDiskMap`** はディスク消費量を `BPlusTreeDiskMap`（`208.7 B/ent`）比 **4.0 倍（`51.6 B/ent`）**（Raw）・**5.9 倍（`35.1 B/ent`）**（Suffix-HOPE ALM）圧縮し、**`LsmDiskMap`** は **`24.6 B/ent`（`394` ページ、`1.54 MB` — B+-Tree 比 8.47 分の 1）** のオンディスク最小記録を達成しつつ Bloom フィルタで `getMiss` を **3.3～5.3 倍高速化（`277–285 ns`）**。詳細は [`docs/disk-benchmark.md`](docs/disk-benchmark.md)。
+- **ワークロード多様性検証（`ZIPF_TEXT`, `ZIPF_URL`, Zipf($\theta=0.99$) ヒット, 早期 vs 終端ミス）**: べき乗則の重い裾を持つ Zipf テキストと末尾 1 文字変異の終端ミス（`getMissLate`）を導入した結果、2 つの重要な逆転現象を確認：(1) **終端ミス**では `ART_MAP`/`ARENA_ART_MAP` が早期ルートミス比 **8～19 倍低速化（`244–481 ns`）** する一方、リーフ内 1B SWAR 指紋で即棄却できる **`ART_WORMHOLE_MAP`** が順序付き終端ミス全勝（**`186.5 / 227.0 / 302.7 ns`** — ART 比 1.3～1.65 倍、HOT/TreeMap 比 2.6～3.9 倍高速！）、ハッシュ／Swiss-CSR 系（`SWISS_HASH_MAP` `19.9–21.7 ns`, `SWISS_CSR_OPT_FSST` `59.3–76.5 ns`）はミス位置に完全不変。(2) **Zipf テキスト**では 255 シンボルの 8bit `FSST` が飽和し大容量辞書コーデックが全面逆転（`ZIPF_TEXT` 1 位 **`BLOCK_PREFIX_ONPAIR16` `44.94 B/ent`**、`ZIPF_URL` 1 位フラット **`ONPAIR_DP` `47.30 B`** / **`ONPAIR` `47.37 B`** & **`BLOCK_PREFIX_ONPAIR16` `47.36 B`** が `BLOCK_PREFIX_OPT_FSST` `50.41 B` を凌駕し検索も高速！）。詳細は [`docs/workload-diversity.md`](docs/workload-diversity.md)。
 - **5 段階文字列コーデック検証（`FSST`/`12`, `OptFSST`/`12`, `OptHOPE`, `OnPair`/`OnPair16` (+DP), `OnPair16-HOPE` — 22 モード CSR）**: [`formal/fsst/`](formal/fsst/)（10/10 ジョブ）・[`formal/onpair/`](formal/onpair/)（6/6 ジョブ、`decodeStream_compact` と `dpBytes_le_greedyBytes` 証明）・[`formal/hope/Hope/OptHope.lean`](formal/hope/Hope/OptHope.lean)（12/12 ジョブ、`dp_lookahead_breaks_order` 反例証明）で形式検証済み。22 モード `SwissCsrStringMap<V>` において：(1) **`ONPAIR16_HOPE`**（OnPair16 単一パス辞書発見 + 2,048 シンボル順序保存 Hu-Tucker 符号化）が **フラット（ブロック前置なし）`URL` 最小記録 `50.43 B/ent`（値除く `34.43 B`・厳密順序保存！）** を樹立し、`HOPE_ALM`（`68.71 B`）を **−18.28 B/ent（値除く −34.7%）**・`OPT_HOPE_12`（`57.49 B`）を **−7.06 B/ent** 引き離しつつ走査も **41～62% 高速化（`51.9 ms`）** し、非順序保存の無制限 `ONPAIR_DP`（`52.93 B`）をも上回る快挙を達成。(2) 無制限 **`ONPAIR`**（`53.03 B/ent`, `12` objs）は **フラット `URL` 最速（ヒット `306.8 ns`・走査 `7.94 ms`）**（`ONPAIR_DP` の削減は ≤0.10 B/ent に留まり貪欲 LPM が既に 99.5–99.9% 最適）。(3) **`BLOCK_PREFIX_OPT_FSST`** が **1 階層 `URL`（`46.10 B/ent` — `TreeMap` 比 4.91 分の 1 / 値除く 6.99 分の 1、`14` objs）と `STRING`（`37.90 B/ent`）の総合記録**および最速走査（**`5.23 ms`**）を保持（`UUID` `48.65 B`・`SFDC_ID18` `37.99 B` は `BLOCK_PREFIX_FSST`、順序保存ブロック CSR は `BLOCK_PREFIX_OPT_HOPE` `47.37 B`）。詳細は [`docs/codec-benchmark.md`](docs/codec-benchmark.md)。
 - **2.4 分の 1 のメモリ & わずか `8` オブジェクトで `ConcurrentHashMap` を上回る並行順不同マップ（`ConcurrentSwissHashMap`）**: Lean 4 形式検証済み（`formal/concswiss/`、10/10 Lake ジョブ、`sorry` ゼロ）。16B に同居させた `ctrl64`+`verLock64`、zero-`verLock` `getMiss`、C2 インライン化 Probe-0 `put`/`remove`、協調 64 グループ・リサイズを採用。`65k` で **`20.00 B/ent`・わずか `8` オブジェクト**（`ConcurrentHashMap` の `48.00 B/ent`・`65,538` オブジェクト比で **オブジェクト数 8,192 分の 1**、`1M` でも **`8` vs `1,048,578` オブジェクト**！）、チャーン時の GC アロケーションを完全排除（**`0.001 B/op`** vs `32 B/op`）、`forEach` は **2.1 倍高速**（`561–588 µs` vs `1,173–1,234 µs`）。8 スレッドでも `65k` `INT` の `getHit`（`145.3` vs `136.4`）・`getMiss`（**`204.3` vs `172.4 ops/µs`**）・`readHeavy95`（`127.0` vs `119.5` `INT`、`76.0` vs `75.4` `STR`）・`churnRemoveReinsert`（`22.6` vs `20.1`）、および `1M` の `readHeavy95`（**`61.7` vs `45.1` — 1.37 倍高速**）と `STR` `getMiss`（`63.2` vs `59.1`）で `ConcurrentHashMap` を上回ります。詳細は [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)。
 - **`ConcurrentSkipListMap` を 4 倍～11 倍上回り、メモリ量でも `ConcurrentSkipListMap`・`ConcurrentHashMap` 双方を下回る並行順序付きマップ（ART-OLC）**: Lean 4 形式検証済み（`formal/artolc/`、12/12 Lake ジョブ、`sorry` ゼロ）。8 スレッド（`N = 65,536`）で **`ConcurrentArtOlcMap`** は `getHit` **`54.9 / 18.8 / 11.5 ops/µs`**、`getMiss` **`65.9 / 60.3 / 10.8 ops/µs`**、`putUpdate100` **`48.8 / 14.8 / 9.5 ops/µs`**（`INTEGER`/`STRING`/`URL` — **`ConcurrentSkipListMap` の 4.0 倍～10.7 倍高速**、`INTEGER` 更新は `ConcurrentHashMap` の **83%** に肉薄！）、100% 構造チャーンでも **`10.1 / 4.7 / 1.9 ops/µs`**。アリーナ版 **`ArenaConcurrentArtOlcMap`** は構造メモリを **`28.5–33.1 B/ent`・`160–182` オブジェクト** まで圧縮（`ConcurrentSkipListMap` の `36.0–37.8 B/ent`・`~99k` オブジェクト比で **オブジェクト数約 600 分の 1・8～21% 省メモリ**、`ConcurrentHashMap` 比 **31～41% 省メモリ**）、8T `STRING` ヒット（`21.5 ops/µs`）や `STRING`/`URL` 更新（`16.0 / 10.5 ops/µs`）ではオブジェクト版 ART-OLC をも上回り、100% 構造チャーンの GC アロケーションを **`~0.01–0.03 B/op`**（SkipList は `60 B/op`）へ削減します。詳細は [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)。
@@ -104,7 +106,8 @@
 │   ├── experiments.md              # 設計・最適化ログ（ART/ArenaART, ART-OLC, ConcurrentSwiss, Wormhole/ArtWormhole, Codecs, Vector/Cuckoo 検証）
 │   ├── fill-factor-experiment.md   # Elastic vs. Funnel 充填率スイープ（0.90 vs. 0.80 vs. 0.75）
 │   ├── long-text-benchmark.md      # UUID, SFDC_ID18, URL キーでのプレフィックス圧縮・HOPE・1 階層 SwissCsr 検証
-│   └── two-level-benchmark.md      # 2 階層 Map<String, Map<String, Object>> 検証（疎・均衡・密）
+│   ├── two-level-benchmark.md      # 2 階層 Map<String, Map<String, Object>> 検証（疎・均衡・密）
+│   └── workload-diversity.md       # Zipf テキスト（ZIPF_TEXT, ZIPF_URL）・Zipf(0.99) アクセス偏り・早期 vs 終端ミス検証
 ├── formal/
 │   ├── art/                        # Adaptive Radix Tree の Lean 4 形式モデル（Node4/16/48/256, 楽観的 prefix8, 縮約）
 │   ├── artolc/                     # 並行 ART-OLC の Lean 4 形式モデル（VersionLock, LockCoupling, LeafProtocol, ArenaReuse）
@@ -121,8 +124,8 @@
 │   ├── wormhole/                   # Wormhole の Lean 4 形式モデル（Bitmap256, Prefix16, 段階的分割/統合）
 │   └── openaddr/                   # Elastic, Funnel, SwissTable, Bucketed Cuckoo の Lean 4 形式モデル
 ├── src/main/java/io/github/maps/
-│   ├── bench/                      # JMH ベンチマーク群（Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, CodecCsr, TwoLevel, ConcurrentOrdered, DiskBPlusTree, DiskUrlHope）
-│   ├── dataset/                    # 決定論的データセット生成器（INT, STR, UUID, SFDC_ID18, URL）
+│   ├── bench/                      # JMH ベンチマーク群（Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, CodecCsr, WorkloadDiversity, TwoLevel, ConcurrentOrdered, DiskBPlusTree, DiskUrlHope）
+│   ├── dataset/                    # 決定論的データセット生成器（INT, STR, UUID, SFDC_ID18, URL, ZIPF_TEXT, ZIPF_URL; 均等/Zipf/早期ミス/終端ミス）
 │   ├── disk/                       # 共通オンディスクストレージ層（DiskMap, Codec/Codecs, HopeStringCodec, FileChannel/MmapPageStore, BufferPool, SlottedPage, SlabPage）
 │   ├── impl/
 │   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper
@@ -152,7 +155,7 @@
 mvn clean package
 ```
 
-全 196 件の JUnit 5 コントラクト・ファズ・コーデック・永続化・8 スレッド並行ストレステストを実行し、シェード済み uber-jar `target/benchmarks.jar` を生成します。
+全 217 件の JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8 スレッド並行ストレステストを実行し、シェード済み uber-jar `target/benchmarks.jar` を生成します。
 
 ### 2. Lean 4 形式モデルの検証（Lean `v4.36.0`）
 
@@ -207,6 +210,10 @@ java --add-modules jdk.incubator.vector -jar target/benchmarks.jar VectorSwissBe
 # 22 モード 1 階層 CSR 文字列コーデックベンチマーク（FSST/12, OptFSST/12, OptHOPE, OnPair/16 +DP, OnPair16-HOPE）
 java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.CodecCsrBenchmark
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar CodecCsrBenchmark -prof gc
+
+# ワークロード多様性ベンチマーク（ZIPF_TEXT / ZIPF_URL の JOL + 均等 vs Zipf ヒット & 早期 vs 終端ミス）
+java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.WorkloadDiversityBenchmark
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar WorkloadDiversityBenchmark
 
 # 2 階層 Map<String, Map<String, Object>> ベンチマーク（16k×4, 1k×64, 64×1k）
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar TwoLevelMapBenchmark -prof gc

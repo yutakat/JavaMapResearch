@@ -169,9 +169,214 @@ public enum KeyType {
             key.hashCode();
             return key;
         }
+    },
+
+    /**
+     * Variable-length (~22-85 char) natural-language / technical phrase keys whose words are
+     * sampled from a 2,048-word vocabulary under a Zipf(&alpha; = 1.0) power-law distribution
+     * (heavy head + long tail). Present and missing keys share the exact same Zipfian word
+     * prefix distribution and diverge only in the trailing disambiguator.
+     */
+    ZIPF_TEXT {
+        @Override
+        public Object makeKey(int index, boolean present, SplittableRandom rng) {
+            long h = mix64(index * 0x9E37_79B9_7F4A_7C15L ^ 0x517C_C1B7_2722_0A95L);
+            int wordCount = 3 + (int) (h & 3L); // 3..6 Zipfian words
+            StringBuilder sb = new StringBuilder(64);
+            long st = h;
+            for (int w = 0; w < wordCount; w++) {
+                if (w > 0) sb.append(' ');
+                st = mix64(st + 0x9E37_79B9_7F4A_7C15L);
+                double u = ((st >>> 11) * 0x1.0p-53);
+                sb.append(ZIPF_WORDS[sampleZipf(ZIPF_WORDS_CDF, u)]);
+            }
+            sb.append('-');
+            long uniq = Integer.toUnsignedLong(mix32((index << 1) | (present ? 0 : 1)));
+            appendHex(sb, uniq, 8);
+            String key = sb.toString();
+            key.hashCode();
+            return key;
+        }
+    },
+
+    /**
+     * Variable-length (~40-155 char) realistic web/API URLs whose hosts (256 ranks), path
+     * segments (1,024 ranks, 2..5 segments), and optional query parameters follow a Zipf(&alpha; = 1.0)
+     * power-law distribution — unlike the uniform 64-template {@link #URL}, this creates a genuine
+     * heavy tail of domains, directories, and variable key lengths.
+     */
+    ZIPF_URL {
+        @Override
+        public Object makeKey(int index, boolean present, SplittableRandom rng) {
+            long h = mix64(index * 0xBF58_476D_1CE4_E5B9L ^ 0x94D0_49BB_1331_11EBL);
+            long st = h;
+            StringBuilder sb = new StringBuilder(128);
+            sb.append((h & 7L) == 0L ? "http://" : "https://");
+
+            st = mix64(st + 0x9E37_79B9_7F4A_7C15L);
+            sb.append(ZIPF_HOSTS[sampleZipf(ZIPF_HOSTS_CDF, (st >>> 11) * 0x1.0p-53)]);
+
+            int depth = 2 + (int) ((h >>> 3) & 3L); // 2..5 path segments
+            for (int d = 0; d < depth; d++) {
+                sb.append('/');
+                st = mix64(st + 0x9E37_79B9_7F4A_7C15L);
+                sb.append(ZIPF_SEGMENTS[sampleZipf(ZIPF_SEGMENTS_CDF, (st >>> 11) * 0x1.0p-53)]);
+            }
+            sb.append('/');
+            long uniq = Integer.toUnsignedLong(mix32((index << 1) | (present ? 0 : 1)));
+            appendHex(sb, uniq, 8);
+
+            // ~50% include Zipfian query parameters
+            if ((h & 0x20L) != 0L) {
+                st = mix64(st + 0x9E37_79B9_7F4A_7C15L);
+                sb.append('?').append(ZIPF_QUERIES[sampleZipf(ZIPF_QUERIES_CDF, (st >>> 11) * 0x1.0p-53)]);
+            }
+            String key = sb.toString();
+            key.hashCode();
+            return key;
+        }
     };
 
     public abstract Object makeKey(int index, boolean present, SplittableRandom rng);
+
+    /* ===================== Deterministic Zipf(alpha = 1.0) Text Vocabularies ===================== */
+
+    private static final String[] BASE_WORDS = {
+            "the", "of", "and", "to", "in", "for", "data", "service", "index", "cache",
+            "user", "request", "query", "node", "key", "value", "table", "page", "block", "stream",
+            "search", "prefix", "tree", "hash", "map", "store", "memory", "disk", "read", "write",
+            "event", "metric", "order", "item", "record", "field", "column", "row", "group", "shard",
+            "cluster", "region", "tenant", "account", "session", "token", "auth", "policy", "config", "state",
+            "status", "error", "retry", "timeout", "latency", "batch", "queue", "worker", "thread", "lock",
+            "version", "epoch", "snapshot", "delta", "merge", "split", "compact", "encode", "decode", "symbol",
+            "alpha", "beta", "gamma", "prod", "stage", "dev", "west", "east", "north", "south",
+            "cloud", "edge", "core", "api", "app", "web", "cdn", "gateway", "proxy", "router",
+            "client", "server", "broker", "leader", "replica", "primary", "backup", "archive", "log", "trace",
+            "span", "profile", "report", "summary", "detail", "list", "view", "filter", "sort", "limit",
+            "offset", "cursor", "range", "scan", "lookup", "probe", "bucket", "slot", "entry", "leaf",
+            "branch", "root", "path", "segment", "chunk", "slab", "arena", "pool", "buffer", "frame",
+            "header", "footer", "payload", "body", "meta", "tag", "label", "name", "type", "kind",
+            "code", "mode", "flag", "mask", "bit", "byte", "word", "string", "text", "json",
+            "document", "article", "message", "comment", "review", "rating", "score", "rank", "weight", "count",
+            "total", "average", "median", "min", "max", "sum", "rate", "ratio", "size", "length",
+            "width", "depth", "height", "level", "tier", "layer", "zone", "domain", "host", "port",
+            "endpoint", "route", "handler", "action", "method", "result", "output", "input", "source", "target",
+            "create", "update", "delete", "insert", "remove", "fetch", "load", "save", "sync", "flush"
+    };
+
+    private static final String[] WORD_SUFFIXES = {
+            "", "s", "ed", "ing", "er", "ion", "ly", "able", "set", "map", "id", "v2"
+    };
+
+    private static final String[] TLDS = {"com", "io", "net", "org", "dev", "cloud", "ai", "co"};
+    private static final String[] SUBDOMAINS = {"api", "www", "cdn", "app", "docs", "auth", "data", "edge"};
+
+    private static final String[] ZIPF_WORDS = buildZipfWords(2048);
+    private static final double[] ZIPF_WORDS_CDF = buildZipfCdf(ZIPF_WORDS.length, 1.0);
+
+    private static final String[] ZIPF_HOSTS = buildZipfHosts(256);
+    private static final double[] ZIPF_HOSTS_CDF = buildZipfCdf(ZIPF_HOSTS.length, 1.0);
+
+    private static final String[] ZIPF_SEGMENTS = buildZipfSegments(1024);
+    private static final double[] ZIPF_SEGMENTS_CDF = buildZipfCdf(ZIPF_SEGMENTS.length, 1.0);
+
+    private static final String[] ZIPF_QUERIES = buildZipfQueries(128);
+    private static final double[] ZIPF_QUERIES_CDF = buildZipfCdf(ZIPF_QUERIES.length, 1.0);
+
+    private static String[] buildZipfWords(int n) {
+        String[] out = new String[n];
+        for (int i = 0; i < n; i++) {
+            if (i < BASE_WORDS.length) {
+                out[i] = BASE_WORDS[i];
+            } else {
+                int w1 = i % BASE_WORDS.length;
+                int suf = (i / BASE_WORDS.length) % WORD_SUFFIXES.length;
+                int w2 = (i * 31 + 7) % BASE_WORDS.length;
+                if (suf > 0 && i < BASE_WORDS.length * 4) {
+                    out[i] = BASE_WORDS[w1] + WORD_SUFFIXES[suf];
+                } else {
+                    out[i] = BASE_WORDS[w1] + "_" + BASE_WORDS[w2];
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String[] buildZipfHosts(int n) {
+        String[] out = new String[n];
+        for (int i = 0; i < n; i++) {
+            String sub = SUBDOMAINS[i % SUBDOMAINS.length];
+            String w = BASE_WORDS[(i * 7 + 3) % BASE_WORDS.length];
+            String tld = TLDS[(i / SUBDOMAINS.length) % TLDS.length];
+            out[i] = (i < 16)
+                    ? (sub + "." + w + "-platform." + tld)
+                    : (sub + "." + w + "-" + (i / 8) + "." + tld);
+        }
+        return out;
+    }
+
+    private static String[] buildZipfSegments(int n) {
+        String[] out = new String[n];
+        String[] prefixes = {"v1", "v2", "v3", "api", "internal", "public", "org", "team", "proj", "env"};
+        for (int i = 0; i < n; i++) {
+            if (i < prefixes.length) {
+                out[i] = prefixes[i];
+            } else if (i < prefixes.length + BASE_WORDS.length) {
+                out[i] = BASE_WORDS[i - prefixes.length];
+            } else {
+                int a = (i * 13 + 5) % BASE_WORDS.length;
+                int b = (i * 29 + 11) % BASE_WORDS.length;
+                out[i] = BASE_WORDS[a] + "-" + BASE_WORDS[b];
+            }
+        }
+        return out;
+    }
+
+    private static String[] buildZipfQueries(int n) {
+        String[] keys = {"region", "format", "sort", "limit", "lang", "env", "version", "view"};
+        String[] vals = {"us-east", "eu-west", "ap-ne", "json", "desc", "asc", "en", "ja", "prod", "v2", "compact", "full"};
+        String[] out = new String[n];
+        for (int i = 0; i < n; i++) {
+            String k1 = keys[i % keys.length];
+            String v1 = vals[(i * 5 + 1) % vals.length];
+            if (i < 32) {
+                out[i] = k1 + "=" + v1;
+            } else {
+                String k2 = keys[(i + 3) % keys.length];
+                String v2 = vals[(i * 7 + 2) % vals.length];
+                out[i] = k1 + "=" + v1 + "&" + k2 + "=" + v2;
+            }
+        }
+        return out;
+    }
+
+    private static double[] buildZipfCdf(int n, double alpha) {
+        double[] cdf = new double[n];
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            sum += 1.0 / Math.pow(i + 1.0, alpha);
+            cdf[i] = sum;
+        }
+        for (int i = 0; i < n; i++) {
+            cdf[i] /= sum;
+        }
+        cdf[n - 1] = 1.0;
+        return cdf;
+    }
+
+    private static int sampleZipf(double[] cdf, double u) {
+        int lo = 0;
+        int hi = cdf.length - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (cdf[mid] < u) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
 
     private static String formatUuid(long hi, long lo) {
         char[] c = new char[36];

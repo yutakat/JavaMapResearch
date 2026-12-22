@@ -1,6 +1,8 @@
 package io.github.maps.dataset;
 
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.SplittableRandom;
 
 /**
@@ -21,12 +23,25 @@ public final class Dataset {
     public final Object[] values;
     public final Map.Entry<Object, Object>[] entries;
 
-    /** Shuffled power-of-two sequence of 100% present keys. */
+    /** Shuffled power-of-two sequence of 100% present keys (uniform access). */
     public final Object[] hitProbeKeys;
-    /** Shuffled power-of-two sequence of 100% absent keys. */
+    /** Shuffled power-of-two sequence of 100% absent keys (default KeyType miss). */
     public final Object[] missProbeKeys;
     /** Shuffled power-of-two sequence of 50% present / 50% absent keys. */
     public final Object[] mixedProbeKeys;
+    /** Power-of-two sequence of 100% present keys sampled under Zipf(&theta; = 0.99) access skew. */
+    public final Object[] zipfHitProbeKeys;
+    /**
+     * Power-of-two sequence of 100% absent keys diverging near byte 0..4 (e.g. {@code "key-m-..."} /
+     * {@code "!miss-..."} — early root/prefix rejection).
+     */
+    public final Object[] earlyMissProbeKeys;
+    /**
+     * Power-of-two sequence of 100% absent keys formed by mutating only the final character/bit of
+     * real {@code presentKeys} (e.g. {@code "key-p-...f"} &rarr; {@code "key-p-...g"} — late leaf
+     * rejection forcing full prefix/trie traversal).
+     */
+    public final Object[] lateMissProbeKeys;
     /** Bitmask {@code hitProbeKeys.length - 1} for fast wrap-around indexing. */
     public final int probeMask;
 
@@ -40,7 +55,10 @@ public final class Dataset {
             Map.Entry<Object, Object>[] entries,
             Object[] hitProbeKeys,
             Object[] missProbeKeys,
-            Object[] mixedProbeKeys) {
+            Object[] mixedProbeKeys,
+            Object[] zipfHitProbeKeys,
+            Object[] earlyMissProbeKeys,
+            Object[] lateMissProbeKeys) {
         this.keyType = keyType;
         this.size = size;
         this.presentKeys = presentKeys;
@@ -50,6 +68,9 @@ public final class Dataset {
         this.hitProbeKeys = hitProbeKeys;
         this.missProbeKeys = missProbeKeys;
         this.mixedProbeKeys = mixedProbeKeys;
+        this.zipfHitProbeKeys = zipfHitProbeKeys;
+        this.earlyMissProbeKeys = earlyMissProbeKeys;
+        this.lateMissProbeKeys = lateMissProbeKeys;
         this.probeMask = hitProbeKeys.length - 1;
     }
 
@@ -88,6 +109,9 @@ public final class Dataset {
         Object[] hitProbe = new Object[probeLen];
         Object[] missProbe = new Object[probeLen];
         Object[] mixedProbe = new Object[probeLen];
+        Object[] zipfHitProbe = new Object[probeLen];
+        Object[] earlyMissProbe = new Object[probeLen];
+        Object[] lateMissProbe = new Object[probeLen];
 
         if (size > 0) {
             for (int i = 0; i < probeLen; i++) {
@@ -98,16 +122,138 @@ public final class Dataset {
                         : missingKeys[rng.nextInt(size)];
             }
             shuffle(mixedProbe, rng);
+
+            // Zipf(theta = 0.99) skewed access over presentKeys (presentKeys is already shuffled)
+            double[] zipfCdf = buildZipfCdf(size, 0.99);
+            for (int i = 0; i < probeLen; i++) {
+                zipfHitProbe[i] = presentKeys[sampleZipf(zipfCdf, rng.nextDouble())];
+            }
+
+            // Build guaranteed-absent early-mismatch and late-mismatch (last-char/bit mutated) probe sets
+            Set<Object> presentSet = new HashSet<>(size * 2);
+            for (Object pk : presentKeys) {
+                presentSet.add(pk);
+            }
+            Object[] earlyPool = new Object[size];
+            Object[] latePool = new Object[size];
+            for (int i = 0; i < size; i++) {
+                earlyPool[i] = makeEarlyMiss(keyType, presentKeys[i], missingKeys[i], presentSet, i);
+                latePool[i] = makeLateMiss(keyType, presentKeys[i], presentSet, i);
+            }
+            for (int i = 0; i < probeLen; i++) {
+                earlyMissProbe[i] = earlyPool[rng.nextInt(size)];
+                lateMissProbe[i] = latePool[rng.nextInt(size)];
+            }
         } else {
-            // For size == 0, still populate missProbe with synthetic missing keys
+            // For size == 0, still populate miss probes with synthetic missing keys
             for (int i = 0; i < probeLen; i++) {
                 Object mk = keyType.makeKey(i, false, rng);
                 missProbe[i] = mk;
                 mixedProbe[i] = mk;
+                earlyMissProbe[i] = mk;
+                lateMissProbe[i] = mk;
             }
         }
 
-        return new Dataset(keyType, size, presentKeys, missingKeys, values, entries, hitProbe, missProbe, mixedProbe);
+        return new Dataset(keyType, size, presentKeys, missingKeys, values, entries,
+                hitProbe, missProbe, mixedProbe, zipfHitProbe, earlyMissProbe, lateMissProbe);
+    }
+
+    private static Object makeEarlyMiss(KeyType kt, Object presentKey, Object defaultMiss,
+                                        Set<Object> presentSet, int idx) {
+        if (kt == KeyType.STRING) {
+            // Original STRING missing key ("key-m-...") already diverges at byte 4
+            return defaultMiss;
+        }
+        if (kt == KeyType.INTEGER) {
+            int base = ((Integer) defaultMiss);
+            int cand = base ^ 0x8000_0000;
+            while (presentSet.contains(cand)) {
+                cand += 0x0100_0001;
+            }
+            return Integer.valueOf(cand);
+        }
+        String s = (String) presentKey;
+        // Mutate byte 0 to a prefix char never produced by present keys ('~') -> instant root miss
+        String cand = "~" + (s.length() > 1 ? s.substring(1) : Integer.toHexString(idx));
+        while (presentSet.contains(cand)) {
+            cand = "~" + cand;
+        }
+        cand.hashCode();
+        return cand;
+    }
+
+    private static Object makeLateMiss(KeyType kt, Object presentKey, Set<Object> presentSet, int idx) {
+        if (kt == KeyType.INTEGER) {
+            int base = (Integer) presentKey;
+            // Mutate only LSBs (XOR 1, 2, 3...) so MSB-first radix tries descend all 4 bytes!
+            for (int delta = 1; delta < 1024; delta++) {
+                int cand = base ^ delta;
+                if (!presentSet.contains(cand)) {
+                    return Integer.valueOf(cand);
+                }
+            }
+            int cand = base + 1;
+            while (presentSet.contains(cand)) cand++;
+            return Integer.valueOf(cand);
+        }
+        String s = (String) presentKey;
+        if (s.isEmpty()) {
+            String cand = "z";
+            cand.hashCode();
+            return cand;
+        }
+        // Mutate ONLY the final character (e.g. "key-p-...f" -> "key-p-...g"), preserving len-1 prefix bytes!
+        char[] chars = s.toCharArray();
+        int last = chars.length - 1;
+        char orig = chars[last];
+        for (int step = 1; step <= 26; step++) {
+            char next = (orig >= 'a' && orig <= 'z') ? (char) ('a' + ((orig - 'a' + step) % 26))
+                    : (orig >= '0' && orig <= '9') ? (char) ('0' + ((orig - '0' + step) % 10))
+                    : (char) (33 + ((orig + step) % 90));
+            if (next == orig) continue;
+            chars[last] = next;
+            String cand = new String(chars);
+            if (!presentSet.contains(cand)) {
+                cand.hashCode();
+                return cand;
+            }
+        }
+        // Fallback: append single suffix char (still shares 100% of original key as prefix!)
+        String cand = s + "!";
+        while (presentSet.contains(cand)) {
+            cand = cand + "!";
+        }
+        cand.hashCode();
+        return cand;
+    }
+
+    private static double[] buildZipfCdf(int n, double theta) {
+        double[] cdf = new double[n];
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            sum += 1.0 / Math.pow(i + 1.0, theta);
+            cdf[i] = sum;
+        }
+        for (int i = 0; i < n; i++) {
+            cdf[i] /= sum;
+        }
+        cdf[n - 1] = 1.0;
+        return cdf;
+    }
+
+    private static int sampleZipf(double[] cdf, double u) {
+        int lo = 0;
+        int hi = cdf.length - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (cdf[mid] < u) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 
     private static int nextPowerOfTwo(int n) {
