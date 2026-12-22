@@ -10,3 +10,4 @@
 import ArtWormhole.LexOrder
 import ArtWormhole.AnchorArt
 import ArtWormhole.LeafPartition
+import ArtWormhole.SuffixLeaf

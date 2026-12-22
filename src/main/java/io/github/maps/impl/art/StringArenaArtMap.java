@@ -912,6 +912,164 @@ public final class StringArenaArtMap<V> extends AbstractMap<String, V> {
         }
     }
 
+    /**
+     * Callback invoked when folding {@code StringArenaArtMap} into prefix-aligned leaves:
+     * {@code prefixDepth} is the exact ART branching depth shared by the current subtree before
+     * descending to the entry (so callers can flush leaf boundaries right on ART prefix drops).
+     */
+    @FunctionalInterface
+    public interface PrefixAwareEntryConsumer<V> {
+        void accept(byte[] rawKey, int rawLen, int branchDepth, V value);
+    }
+
+    /**
+     * Streams all entries in strict ascending order while exposing the exact ART prefix depth
+     * of the enclosing branch node (reusing {@code Node1} compressed paths so downstream leaf
+     * builders can align leaf splits with natural ART prefix boundaries).
+     */
+    public void forEachRawBytesWithBranchDepth(PrefixAwareEntryConsumer<V> action) {
+        Objects.requireNonNull(action);
+        if (root != TAG_EMPTY) {
+            byte[] pathBuf = new byte[128];
+            forEachRawNodeWithDepth(root, pathBuf, 0, 0, action);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void forEachRawNodeWithDepth(int handle, byte[] pathBuf, int depth, int branchDepth,
+                                         PrefixAwareEntryConsumer<V> action) {
+        int tag = handle >>> TAG_SHIFT;
+        int id = handle & ID_MASK;
+        switch (tag) {
+            case TAG_LEAF -> {
+                int off = leafOff[id >>> LEAF_SHIFT][id & LEAF_MASK];
+                V v = (V) leafVals[id >>> LEAF_SHIFT][id & LEAF_MASK];
+                if (off == SUFFIX_EMPTY) {
+                    action.accept(pathBuf, depth, branchDepth, v);
+                    return;
+                }
+                byte[] chunk = suffixChunks[off >>> SUF_SHIFT];
+                int pos = off & SUF_MASK;
+                int b0 = chunk[pos] & 0xFF;
+                int sufLen;
+                int dataPos;
+                if ((b0 & 0x80) == 0) {
+                    sufLen = b0;
+                    dataPos = pos + 1;
+                } else {
+                    sufLen = (b0 & 0x7F) | ((chunk[pos + 1] & 0xFF) << 7) | ((chunk[pos + 2] & 0xFF) << 15);
+                    dataPos = pos + 3;
+                }
+                byte[] full = ensureBuf(pathBuf, depth + sufLen);
+                System.arraycopy(chunk, dataPos, full, depth, sufLen);
+                action.accept(full, depth + sufLen, branchDepth, v);
+            }
+            case TAG_NODE1 -> {
+                byte[] slab = node1s[id >>> N1_SHIFT];
+                int base = (id & N1_MASK) * N1_STRIDE;
+                int len = (int) INT_LE.get(slab, base + 4);
+                pathBuf = ensureBuf(pathBuf, depth + len);
+                long pfx0 = (long) LONG_LE.get(slab, base + 8);
+                int c0 = Math.min(len, 8);
+                for (int i = 0; i < c0; i++) {
+                    pathBuf[depth + i] = (byte) ((pfx0 >>> ((7 - i) << 3)) & 0xFFL);
+                }
+                if (len > 8) {
+                    long pfx1 = (long) LONG_LE.get(slab, base + 16);
+                    for (int i = 8; i < len; i++) {
+                        pathBuf[depth + i] = (byte) ((pfx1 >>> ((15 - i) << 3)) & 0xFFL);
+                    }
+                }
+                forEachRawNodeWithDepth((int) INT_LE.get(slab, base), pathBuf, depth + len, depth + len, action);
+            }
+            case TAG_NODE4 -> {
+                byte[] slab = node4s[id >>> N4_SHIFT];
+                int base = (id & N4_MASK) * N4_STRIDE;
+                int keys = (int) INT_LE.get(slab, base);
+                pathBuf = ensureBuf(pathBuf, depth + 1);
+                boolean first = true;
+                for (int i = 0; i < 4; i++) {
+                    int ch = (int) INT_LE.get(slab, base + 4 + (i << 2));
+                    if (ch != TAG_EMPTY) {
+                        int bd = first ? branchDepth : depth;
+                        first = false;
+                        int b = (keys >>> (i << 3)) & 0xFF;
+                        if (b == 0) {
+                            int lid = ch & ID_MASK;
+                            action.accept(pathBuf, depth, bd, (V) leafVals[lid >>> LEAF_SHIFT][lid & LEAF_MASK]);
+                        } else {
+                            pathBuf[depth] = (byte) b;
+                            forEachRawNodeWithDepth(ch, pathBuf, depth + 1, bd, action);
+                        }
+                    }
+                }
+            }
+            case TAG_NODE16 -> {
+                byte[] slab = node16s[id >>> N16_SHIFT];
+                int base = (id & N16_MASK) * N16_STRIDE;
+                pathBuf = ensureBuf(pathBuf, depth + 1);
+                boolean first = true;
+                for (int i = 0; i < 16; i++) {
+                    int ch = (int) INT_LE.get(slab, base + 16 + (i << 2));
+                    if (ch != TAG_EMPTY) {
+                        int bd = first ? branchDepth : depth;
+                        first = false;
+                        int b = slab[base + i] & 0xFF;
+                        if (b == 0) {
+                            int lid = ch & ID_MASK;
+                            action.accept(pathBuf, depth, bd, (V) leafVals[lid >>> LEAF_SHIFT][lid & LEAF_MASK]);
+                        } else {
+                            pathBuf[depth] = (byte) b;
+                            forEachRawNodeWithDepth(ch, pathBuf, depth + 1, bd, action);
+                        }
+                    }
+                }
+            }
+            case TAG_NODE48 -> {
+                byte[] slab = node48s[id >>> N48_SHIFT];
+                int base = (id & N48_MASK) * N48_STRIDE;
+                pathBuf = ensureBuf(pathBuf, depth + 1);
+                boolean first = true;
+                for (int b = 0; b < 256; b++) {
+                    int slot = slab[base + 8 + b];
+                    if (slot != 0) {
+                        int bd = first ? branchDepth : depth;
+                        first = false;
+                        int ch = (int) INT_LE.get(slab, base + 264 + ((slot - 1) << 2));
+                        if (b == 0) {
+                            int lid = ch & ID_MASK;
+                            action.accept(pathBuf, depth, bd, (V) leafVals[lid >>> LEAF_SHIFT][lid & LEAF_MASK]);
+                        } else {
+                            pathBuf[depth] = (byte) b;
+                            forEachRawNodeWithDepth(ch, pathBuf, depth + 1, bd, action);
+                        }
+                    }
+                }
+            }
+            case TAG_NODE256 -> {
+                byte[] slab = node256s[id >>> N256_SHIFT];
+                int base = (id & N256_MASK) * N256_STRIDE;
+                pathBuf = ensureBuf(pathBuf, depth + 1);
+                boolean first = true;
+                for (int b = 0; b < 256; b++) {
+                    int ch = (int) INT_LE.get(slab, base + 4 + (b << 2));
+                    if (ch != TAG_EMPTY) {
+                        int bd = first ? branchDepth : depth;
+                        first = false;
+                        if (b == 0) {
+                            int lid = ch & ID_MASK;
+                            action.accept(pathBuf, depth, bd, (V) leafVals[lid >>> LEAF_SHIFT][lid & LEAF_MASK]);
+                        } else {
+                            pathBuf[depth] = (byte) b;
+                            forEachRawNodeWithDepth(ch, pathBuf, depth + 1, bd, action);
+                        }
+                    }
+                }
+            }
+            default -> {}
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private void forEachRawNode(int handle, byte[] pathBuf, int depth, RawEntryConsumer<V> action) {
         int tag = handle >>> TAG_SHIFT;
