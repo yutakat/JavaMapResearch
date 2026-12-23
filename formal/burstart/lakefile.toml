@@ -1,0 +1,5 @@
+name = "burstart"
+defaultTargets = ["BurstArt"]
+
+[[lean_lib]]
+name = "BurstArt"
