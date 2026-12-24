@@ -9,12 +9,8 @@ import io.github.maps.impl.bptree.BPlusTreeEngine;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
-import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.TreeMap;
 import java.util.function.BiConsumer;
 import java.util.zip.CRC32;
 
@@ -63,50 +59,6 @@ public final class LsmEngine implements OrderedByteStore {
     /** Identity sentinel for tombstones inside the MemTable (distinct from empty {@code byte[0]} values). */
     private static final byte[] MEM_TOMBSTONE = new byte[0];
 
-    /** Reusable zero-allocation slice probe for {@link #memTable} lookups. */
-    private static final class SliceProbe {
-        byte[] buf;
-        int off;
-        int len;
-
-        SliceProbe reset(byte[] buf, int off, int len) {
-            this.buf = buf;
-            this.off = off;
-            this.len = len;
-            return this;
-        }
-    }
-
-    private static final Comparator<Object> KEY_OBJ_CMP = (a, b) -> {
-        byte[] ab;
-        int aOff;
-        int aEnd;
-        if (a instanceof byte[] ba) {
-            ab = ba;
-            aOff = 0;
-            aEnd = ba.length;
-        } else {
-            SliceProbe pa = (SliceProbe) a;
-            ab = pa.buf;
-            aOff = pa.off;
-            aEnd = pa.off + pa.len;
-        }
-        byte[] bb;
-        int bOff;
-        int bEnd;
-        if (b instanceof byte[] bArr) {
-            bb = bArr;
-            bOff = 0;
-            bEnd = bArr.length;
-        } else {
-            SliceProbe pb = (SliceProbe) b;
-            bb = pb.buf;
-            bOff = pb.off;
-            bEnd = pb.off + pb.len;
-        }
-        return Arrays.compareUnsigned(ab, aOff, aEnd, bb, bOff, bEnd);
-    };
-
     private final BufferPool pool;
     private final int pageSize;
     private final int maxKeyLength;
@@ -127,9 +79,8 @@ public final class LsmEngine implements OrderedByteStore {
     private SstTable l1Run;
     private SstTable lMaxRun;
 
-    // Active in-memory MemTable
-    private final TreeMap<Object, byte[]> memTable = new TreeMap<>(KEY_OBJ_CMP);
-    private final SliceProbe probe = new SliceProbe();
+    // Active in-memory MemTable (zero-SIMD SWAR8_VARP byte-key ART)
+    private final BytePopcntArtMemTable memTable = new BytePopcntArtMemTable();
     private int memTableBytes;
 
     // Reusable scratch buffers (single-threaded engine)
@@ -359,7 +310,7 @@ public final class LsmEngine implements OrderedByteStore {
     public boolean containsKeyBytes(byte[] key, int keyOff, int keyLen) {
         ensureOpen();
         if (!memTable.isEmpty()) {
-            byte[] mv = memTable.get(probe.reset(key, keyOff, keyLen));
+            byte[] mv = memTable.get(key, keyOff, keyLen);
             if (mv != null) {
                 return mv != MEM_TOMBSTONE;
             }
@@ -393,7 +344,7 @@ public final class LsmEngine implements OrderedByteStore {
     public <V> V getDecoded(byte[] key, int keyOff, int keyLen, BPlusTreeEngine.SliceDecoder<V> decoder) {
         ensureOpen();
         if (!memTable.isEmpty()) {
-            byte[] mv = memTable.get(probe.reset(key, keyOff, keyLen));
+            byte[] mv = memTable.get(key, keyOff, keyLen);
             if (mv != null) {
                 return (mv == MEM_TOMBSTONE) ? null : decoder.decode(mv, 0, mv.length);
             }
@@ -435,7 +386,7 @@ public final class LsmEngine implements OrderedByteStore {
 
     private byte[] lookupRawInternal(byte[] key, int keyOff, int keyLen) {
         if (!memTable.isEmpty()) {
-            byte[] mv = memTable.get(probe.reset(key, keyOff, keyLen));
+            byte[] mv = memTable.get(key, keyOff, keyLen);
             if (mv != null) {
                 return (mv == MEM_TOMBSTONE) ? null : mv.clone();
             }
@@ -476,7 +427,7 @@ public final class LsmEngine implements OrderedByteStore {
         validateKeyVal(key, value);
 
         byte[] prev;
-        byte[] oldMem = memTable.get(probe.reset(key, 0, key.length));
+        byte[] oldMem = memTable.get(key, 0, key.length);
         if (oldMem != null) {
             if (oldMem == MEM_TOMBSTONE) {
                 prev = null;
@@ -486,17 +437,16 @@ public final class LsmEngine implements OrderedByteStore {
                 memTableBytes -= oldMem.length;
             }
             byte[] valCopy = value.clone();
-            memTable.put(key.clone(), valCopy);
+            memTable.put(key, valCopy);
             memTableBytes += valCopy.length;
         } else {
             prev = lookupDiskLevelsBytes(key, 0, key.length);
             if (prev == null) {
                 liveEntryCount++;
             }
-            byte[] keyCopy = key.clone();
             byte[] valCopy = value.clone();
-            memTable.put(keyCopy, valCopy);
-            memTableBytes += keyCopy.length + valCopy.length + 32;
+            memTable.put(key, valCopy);
+            memTableBytes += key.length + valCopy.length + 16;
         }
 
         if (memTableBytes >= config.memTableMaxBytes()) {
@@ -513,7 +463,7 @@ public final class LsmEngine implements OrderedByteStore {
             return null;
         }
 
-        byte[] oldMem = memTable.get(probe.reset(key, 0, key.length));
+        byte[] oldMem = memTable.get(key, 0, key.length);
         if (oldMem != null) {
             if (oldMem == MEM_TOMBSTONE) {
                 return null;
@@ -522,10 +472,10 @@ public final class LsmEngine implements OrderedByteStore {
             memTableBytes -= oldMem.length;
             liveEntryCount--;
             if (l0Runs.isEmpty() && l1Run == null && lMaxRun == null) {
-                memTable.remove(probe.reset(key, 0, key.length));
-                memTableBytes = Math.max(0, memTableBytes - key.length - 32);
+                memTable.remove(key, 0, key.length);
+                memTableBytes = Math.max(0, memTableBytes - key.length - 16);
             } else {
-                memTable.put(key.clone(), MEM_TOMBSTONE);
+                memTable.put(key, MEM_TOMBSTONE);
             }
             return prev;
         }
@@ -535,9 +485,8 @@ public final class LsmEngine implements OrderedByteStore {
             return null;
         }
         liveEntryCount--;
-        byte[] keyCopy = key.clone();
-        memTable.put(keyCopy, MEM_TOMBSTONE);
-        memTableBytes += keyCopy.length + 32;
+        memTable.put(key, MEM_TOMBSTONE);
+        memTableBytes += key.length + 16;
         if (memTableBytes >= config.memTableMaxBytes()) {
             flushMemTable();
         }
@@ -567,22 +516,7 @@ public final class LsmEngine implements OrderedByteStore {
         int n = memTable.size();
         byte[][] keys = new byte[n][];
         byte[][] vals = new byte[n][];
-        int out = 0;
-        for (Map.Entry<Object, byte[]> e : memTable.entrySet()) {
-            byte[] v = e.getValue();
-            if (v == MEM_TOMBSTONE) {
-                if (dropTombs) {
-                    continue;
-                }
-                keys[out] = (byte[]) e.getKey();
-                vals[out] = null;
-                out++;
-            } else {
-                keys[out] = (byte[]) e.getKey();
-                vals[out] = v;
-                out++;
-            }
-        }
+        int out = memTable.exportSorted(keys, vals, MEM_TOMBSTONE, dropTombs);
         memTable.clear();
         memTableBytes = 0;
 
@@ -991,64 +925,52 @@ public final class LsmEngine implements OrderedByteStore {
     }
 
     private final class MemCursor implements RunCursor {
-        private final Iterator<Map.Entry<Object, byte[]>> it;
-        private byte[] curKey;
-        private byte[] curVal;
+        private final BytePopcntArtMemTable.Cursor cursor;
 
         MemCursor(byte[] startKey, boolean strictGreater) {
-            if (startKey == null) {
-                this.it = memTable.entrySet().iterator();
-            } else {
-                this.it = memTable.tailMap(startKey, !strictGreater).entrySet().iterator();
-            }
-            advance();
+            this.cursor = memTable.cursor(startKey, strictGreater);
         }
 
         @Override
         public boolean valid() {
-            return curKey != null;
+            return cursor.valid();
         }
 
         @Override
         public byte[] keyBuf() {
-            return curKey;
+            return cursor.keyBuf();
         }
 
         @Override
         public int keyLength() {
-            return curKey.length;
+            return cursor.keyLength();
         }
 
         @Override
         public boolean isTombstone() {
-            return curVal == MEM_TOMBSTONE;
+            return cursor.value() == MEM_TOMBSTONE;
         }
 
         @Override
         public byte[] copyKey() {
-            return curKey.clone();
+            return Arrays.copyOf(cursor.keyBuf(), cursor.keyLength());
         }
 
         @Override
         public byte[] copyValue() {
-            return (curVal == MEM_TOMBSTONE) ? null : curVal.clone();
+            byte[] v = cursor.value();
+            return (v == MEM_TOMBSTONE) ? null : v.clone();
         }
 
         @Override
         public void emitTo(SliceEntryConsumer consumer) {
-            consumer.accept(curKey, 0, curKey.length, curVal, 0, curVal.length);
+            byte[] v = cursor.value();
+            consumer.accept(cursor.keyBuf(), 0, cursor.keyLength(), v, 0, v.length);
         }
 
         @Override
         public void advance() {
-            if (it.hasNext()) {
-                Map.Entry<Object, byte[]> e = it.next();
-                curKey = (byte[]) e.getKey();
-                curVal = e.getValue();
-            } else {
-                curKey = null;
-                curVal = null;
-            }
+            cursor.advance();
         }
     }
 

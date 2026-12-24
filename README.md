@@ -149,7 +149,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 │   │   ├── hope/                   # HopeEncoder (Single-Char, ALM, OptHOPE/12 & OnPair16-HOPE), HopeImmutableArtMap
 │   │   ├── hot/                    # HotMap, HotNode, KeyEncoder
 │   │   ├── hybridart/              # HybridArtEngine, HybridArtDiskMap, HybridArtConfig, PrefixLeafPage
-│   │   ├── lsm/                    # LsmEngine, LsmDiskMap, LsmConfig, SstTable, SstBuilder, SstDataPage, SstFenceIndex, LsmFilter, LsmBloomFilter, LsmSurfFilter
+│   │   ├── lsm/                    # LsmEngine, LsmDiskMap, LsmConfig, BytePopcntArtMemTable, SstTable, SstBuilder, SstDataPage, SstFenceIndex, LsmFilter, LsmBloomFilter, LsmSurfFilter
 │   │   ├── onpair/                 # OnPair16Encoder (OnPair, OnPair16 & Bellman DP optimal parsing)
 │   │   ├── roart/                  # RoartEngine, RoartDiskMap, RoartConfig, RoartSlabPage, RoartLeafArrayPage
 │   │   ├── wormhole/               # WormholeMap, WormholeMetaTrie, ArenaWormholeMap, ArenaWormholeTrie, ArtWormholeMap, ArtWormholeIndex, StringArtWormholeMap, WormholeKeyEncoder

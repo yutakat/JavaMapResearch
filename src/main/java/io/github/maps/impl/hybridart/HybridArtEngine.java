@@ -71,6 +71,11 @@ public final class HybridArtEngine implements OrderedByteStore {
     private static final byte KIND_NODE16 = 2;
     private static final byte KIND_NODE48 = 3;
     private static final byte KIND_NODE256 = 4;
+    private static final byte KIND_NODE8 = 5;   // 64-bit SWAR sorted node (1..8 children, 8 + count*8 B)
+    private static final byte KIND_NODEP = 6;   // Variable 256-bit Bitmap + POPCNT (9..256 children, 36 + count*8 B)
+
+    private static final long SWAR_ONES = 0x0101_0101_0101_0101L;
+    private static final long SWAR_HIGH = 0x8080_8080_8080_8080L;
 
     private static final int INTERNAL_HEADER_SIZE = 16;
     private static final int LARGE_SLAB_THRESHOLD = 400;
@@ -80,6 +85,8 @@ public final class HybridArtEngine implements OrderedByteStore {
 
     private static final VarHandle LONG_BE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
     private final BufferPool pool;
     private final HopeEncoder suffixEncoder;
@@ -1668,6 +1675,22 @@ public final class HybridArtEngine implements OrderedByteStore {
         int count = SlottedPage.getUnsignedShort(page, off + 2);
         int body = off + INTERNAL_HEADER_SIZE + pLen;
         return switch (kind) {
+            case KIND_NODE8 -> {
+                long w = (long) LONG_LE.get(page, body);
+                long eq = w ^ ((keyByte & 0xFFL) * SWAR_ONES);
+                long m = (eq - SWAR_ONES) & ~eq & SWAR_HIGH;
+                if (m == 0L) yield NO_REF;
+                int idx = Long.numberOfTrailingZeros(m) >>> 3;
+                yield (idx < count) ? (long) LONG_BE.get(page, body + 8 + (idx << 3)) : NO_REF;
+            }
+            case KIND_NODEP -> {
+                // body[0..3] = byte[4] prefixCnt; body[4..35] = long[4] bitmap256; body[36..] = long[count] childRefs
+                int word = keyByte >>> 6;
+                long w = (long) LONG_BE.get(page, body + 4 + (word << 3));
+                if (((w >>> keyByte) & 1L) == 0L) yield NO_REF;
+                int rank = (page[body + word] & 0xFF) + Long.bitCount(w & ((1L << keyByte) - 1L));
+                yield (long) LONG_BE.get(page, body + 36 + (rank << 3));
+            }
             case KIND_NODE4 -> {
                 for (int i = 0; i < count; i++) {
                     if ((page[body + i] & 0xFF) == keyByte) {
@@ -1717,6 +1740,24 @@ public final class HybridArtEngine implements OrderedByteStore {
         }
         int body = off + INTERNAL_HEADER_SIZE + pLen;
         return switch (kind) {
+            case KIND_NODE8 -> {
+                int best = -1;
+                for (int i = 0; i < count; i++) {
+                    if ((page[body + i] & 0xFF) < keyByte) {
+                        best = i;
+                    } else {
+                        break;
+                    }
+                }
+                yield (best < 0) ? NO_REF : (long) LONG_BE.get(page, body + 8 + (best << 3));
+            }
+            case KIND_NODEP -> {
+                // Rank of keyByte = exact count of set bits strictly < keyByte -> predecessor is childRefs[rank - 1]!
+                int word = keyByte >>> 6;
+                long w = (long) LONG_BE.get(page, body + 4 + (word << 3));
+                int rank = (page[body + word] & 0xFF) + Long.bitCount(w & ((1L << keyByte) - 1L));
+                yield (rank == 0) ? NO_REF : (long) LONG_BE.get(page, body + 36 + ((rank - 1) << 3));
+            }
             case KIND_NODE4 -> {
                 int best = -1;
                 for (int i = 0; i < count; i++) {
@@ -1764,6 +1805,8 @@ public final class HybridArtEngine implements OrderedByteStore {
         int count = SlottedPage.getUnsignedShort(page, off + 2);
         int body = off + INTERNAL_HEADER_SIZE + pLen;
         return switch (kind) {
+            case KIND_NODE8 -> (long) LONG_BE.get(page, body + 8 + ((count - 1) << 3));
+            case KIND_NODEP -> (long) LONG_BE.get(page, body + 36 + ((count - 1) << 3));
             case KIND_NODE4 -> (long) LONG_BE.get(page, body + 4 + ((count - 1) << 3));
             case KIND_NODE16 -> (long) LONG_BE.get(page, body + 16 + ((count - 1) << 3));
             case KIND_NODE48 -> {
@@ -1821,6 +1864,25 @@ public final class HybridArtEngine implements OrderedByteStore {
 
             AnchorInternal node = new AnchorInternal(pfx, pLeafPid, count);
             switch (kind) {
+                case KIND_NODE8 -> {
+                    for (int i = 0; i < count; i++) {
+                        node.childBytes[i] = page[body + i];
+                        node.childRefs[i] = (long) LONG_BE.get(page, body + 8 + (i << 3));
+                    }
+                }
+                case KIND_NODEP -> {
+                    int out = 0;
+                    for (int w = 0; w < 4; w++) {
+                        long bits = (long) LONG_BE.get(page, body + 4 + (w << 3));
+                        while (bits != 0L) {
+                            int b = (w << 6) | Long.numberOfTrailingZeros(bits);
+                            node.childBytes[out] = (byte) b;
+                            node.childRefs[out] = (long) LONG_BE.get(page, body + 36 + (out << 3));
+                            bits &= bits - 1L;
+                            out++;
+                        }
+                    }
+                }
                 case KIND_NODE4 -> {
                     for (int i = 0; i < count; i++) {
                         node.childBytes[i] = page[body + i];
@@ -1954,18 +2016,12 @@ public final class HybridArtEngine implements OrderedByteStore {
         byte[] encode() {
             byte kind;
             int bodySize;
-            if (childCount <= 4) {
-                kind = KIND_NODE4;
-                bodySize = 4 + 4 * 8;
-            } else if (childCount <= 16) {
-                kind = KIND_NODE16;
-                bodySize = 16 + 16 * 8;
-            } else if (childCount <= 48) {
-                kind = KIND_NODE48;
-                bodySize = 32 + 256 + 48 * 8;
+            if (childCount <= 8) {
+                kind = KIND_NODE8;
+                bodySize = 8 + childCount * 8;
             } else {
-                kind = KIND_NODE256;
-                bodySize = 32 + 256 * 8;
+                kind = KIND_NODEP;
+                bodySize = 36 + childCount * 8;
             }
 
             int pLen = prefix.length;
@@ -1979,38 +2035,13 @@ public final class HybridArtEngine implements OrderedByteStore {
             }
             int body = INTERNAL_HEADER_SIZE + pLen;
             switch (kind) {
-                case KIND_NODE4 -> {
+                case KIND_NODE8 -> {
                     for (int i = 0; i < childCount; i++) {
                         out[body + i] = childBytes[i];
-                        LONG_BE.set(out, body + 4 + (i << 3), childRefs[i]);
+                        LONG_BE.set(out, body + 8 + (i << 3), childRefs[i]);
                     }
                 }
-                case KIND_NODE16 -> {
-                    for (int i = 0; i < childCount; i++) {
-                        out[body + i] = childBytes[i];
-                        LONG_BE.set(out, body + 16 + (i << 3), childRefs[i]);
-                    }
-                }
-                case KIND_NODE48 -> {
-                    long bm0 = 0L, bm1 = 0L, bm2 = 0L, bm3 = 0L;
-                    Arrays.fill(out, body + 32, body + 288, (byte) -1);
-                    for (int i = 0; i < childCount; i++) {
-                        int b = childBytes[i] & 0xFF;
-                        switch (b >>> 6) {
-                            case 0 -> bm0 |= (1L << (b & 63));
-                            case 1 -> bm1 |= (1L << (b & 63));
-                            case 2 -> bm2 |= (1L << (b & 63));
-                            case 3 -> bm3 |= (1L << (b & 63));
-                        }
-                        out[body + 32 + b] = (byte) i;
-                        LONG_BE.set(out, body + 288 + (i << 3), childRefs[i]);
-                    }
-                    LONG_BE.set(out, body, bm0);
-                    LONG_BE.set(out, body + 8, bm1);
-                    LONG_BE.set(out, body + 16, bm2);
-                    LONG_BE.set(out, body + 24, bm3);
-                }
-                case KIND_NODE256 -> {
+                case KIND_NODEP -> {
                     long bm0 = 0L, bm1 = 0L, bm2 = 0L, bm3 = 0L;
                     for (int i = 0; i < childCount; i++) {
                         int b = childBytes[i] & 0xFF;
@@ -2020,12 +2051,19 @@ public final class HybridArtEngine implements OrderedByteStore {
                             case 2 -> bm2 |= (1L << (b & 63));
                             case 3 -> bm3 |= (1L << (b & 63));
                         }
-                        LONG_BE.set(out, body + 32 + (b << 3), childRefs[i]);
+                        LONG_BE.set(out, body + 36 + (i << 3), childRefs[i]);
                     }
-                    LONG_BE.set(out, body, bm0);
-                    LONG_BE.set(out, body + 8, bm1);
-                    LONG_BE.set(out, body + 16, bm2);
-                    LONG_BE.set(out, body + 24, bm3);
+                    int c0 = Long.bitCount(bm0);
+                    int c1 = c0 + Long.bitCount(bm1);
+                    int c2 = c1 + Long.bitCount(bm2);
+                    out[body] = 0;
+                    out[body + 1] = (byte) c0;
+                    out[body + 2] = (byte) c1;
+                    out[body + 3] = (byte) c2;
+                    LONG_BE.set(out, body + 4, bm0);
+                    LONG_BE.set(out, body + 12, bm1);
+                    LONG_BE.set(out, body + 20, bm2);
+                    LONG_BE.set(out, body + 28, bm3);
                 }
             }
             return out;
