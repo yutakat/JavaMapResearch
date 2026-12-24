@@ -131,14 +131,46 @@ Creating `new BurstArtMap<>(64, true)` or `new WideBurstArtMap<>(64, true)` inse
 
 ---
 
-## 7. Reproducing the Results
+## 7. Variable-Capacity `NodeP` (`PopcntBurstArtMap<V>`) — Zero-SIMD `SWAR8_VARP` Sweeps Memory
+
+Because `findChild(TAG_NODEP, id, b)` never reads `cap`, **[`PopcntBurstArtMap<V>`](../src/main/java/io/github/maps/impl/art/PopcntBurstArtMap.java)** packs variable-capacity 256-bit Bitmap+`POPCNT` nodes (`40 + cap×4 B`, exact-sized `40 + count×4 B` with trimmed final chunk on `compact()`) into a single 4-byte-aligned bump arena (`byte[][] nodePChunks`, 29-bit word offset = 2 GiB addressable), freeing **1–2 top-level 3-bit tags**:
+- **`SWAR8_VARP`** (`Node8` SWAR → Variable `NodeP(9..256)` + `NodeWH`): **zero SIMD**, uses only **6 of 8 tags**, 2-branch `findChild`.
+- **`N4_N16_VARP`** (`Node4` → `Node16` 1×128b SIMD → Variable `NodeP(17..256)` + `NodeWH`): uses **7 of 8 tags**.
+- **`N4_N16_VARP_256`** (`Node4` → `Node16` → Variable `NodeP(17..64)` → `Node256` + `NodeWH`): uses all 8 tags.
+
+Benchmarked in [`PopcntBurstArtBenchmark.java`](../src/main/java/io/github/maps/bench/PopcntBurstArtBenchmark.java) (`N = 65,536`, compacted `RAW`, `-prof gc`, `0.00 B/op` lookups):
+
+### JOL Memory (`Total B/ent`, incl. 16 B values)
+| Variant | Tags Used | `UUID` | `URL` | `ZIPF_TEXT` | `ZIPF_URL` | `DENSE_ASCII94` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `BURST_64` *(4/16/48/256)* | 8/8 | 63.95 B | 56.04 B | 63.81 B | 71.28 B | 50.20 B |
+| `WIDE_BURST_64` *(8/32/128P/256)* | 8/8 | 64.27 B | 56.66 B | 62.47 B | 70.12 B | 49.74 B |
+| **`SWAR8_VARP` *(8/NodeP, zero SIMD)*** | **6/8** | **63.76 B** | **55.95 B** | **62.20 B** | **69.67 B** | **49.47 B** |
+| `N4_N16_VARP` *(4/16/NodeP)* | 7/8 | 63.95 B | 56.04 B | 62.79 B | 69.92 B | **49.47 B** |
+| `N4_N16_VARP_256` *(4/16/P/256)* | 8/8 | 63.95 B | 56.04 B | 62.79 B | 69.92 B | 49.82 B |
+
+### JMH `-prof gc` Latency & Scan (`UUID` / `ZIPF_TEXT` / `ZIPF_URL` / `DENSE_ASCII94`)
+| Variant | `getHitUniform` (ns) | `getHitZipf` (ns) | `getMissLate` (ns) | `iterateForEach` (ms) |
+| :--- | :---: | :---: | :---: | :---: |
+| `BURST_64` *(4/16/48/256)* | 184.4 / 290.9 / 366.6 / 126.7 | 134.4 / 235.8 / 298.0 / **93.9** | 99.3 / 218.7 / 281.7 / **64.1** | 4.11 / **6.12** / 7.66 / **3.80** |
+| `WIDE_BURST_64` *(8/32/128P/256)* | 189.7 / 280.5 / **346.1** / 136.8 | 141.9 / 229.1 / 300.8 / 109.9 | 116.8 / 209.5 / 291.6 / 72.9 | 4.23 / 6.39 / **7.55** / 3.92 |
+| **`SWAR8_VARP` *(zero SIMD)*** | **182.7** / **274.2** / 384.2 / 133.7 | 135.2 / **224.2** / 294.9 / 103.6 | **97.9** / **200.4** / 280.2 / 66.0 | **4.11** / 6.17 / 7.83 / 4.00 |
+| `N4_N16_VARP` *(4/16/NodeP)* | 194.8 / 294.2 / 365.1 / **126.3** | **131.7** / 232.8 / 291.3 / 101.5 | 99.1 / 207.8 / 278.9 / 65.0 | 4.45 / 6.30 / 7.69 / 3.89 |
+| `N4_N16_VARP_256` *(4/16/P/256)* | 184.4 / 291.9 / 372.3 / 132.5 | 134.8 / 227.2 / **286.6** / 103.0 | 98.6 / 204.7 / **247.1** / 67.0 | 4.20 / 6.18 / 7.70 / 3.98 |
+
+- **`SWAR8_VARP` sweeps 5/5 datasets on memory** (`−0.27 to −0.71 B/ent` smaller than `WIDE_BURST_64` and smaller than `BURST_64` everywhere) while beating `WIDE_BURST_64` (`Node32` SIMD) on `UUID` (`182.7` vs `189.7 ns`, late miss `97.9` vs `116.8 ns`), `ZIPF_TEXT` (`274.2 / 224.2 / 200.4 ns`), and `DENSE_ASCII94` (`133.7 / 103.6 / 66.0 ns`) with **zero `jdk.incubator.vector` dependency** and **2 free top-level tags**.
+- **`N4_N16_VARP`** matches `BURST_64` on `DENSE_ASCII94` uniform hits (`126.3` vs `126.7 ns`) and late misses (`65.0` vs `64.1 ns`) while shrinking `DENSE_ASCII94` to `49.47 B/ent` (`−0.73 B/ent` vs `Node256`) and winning `UUID` Zipf hits (`131.7 ns`).
+
+---
+
+## 8. Reproducing the Results
 
 ```bash
 # 1. Verify Lean 4 proofs (BurstArt/Model.lean & Art/WideNodes.lean)
 (cd formal/burstart && lake build)
 (cd formal/art && lake build)
 
-# 2. Build & run all 260 unit tests (incl. BurstArtMapTest & WideBurstArtMapTest)
+# 2. Build & run all 269 unit tests (incl. BurstArtMapTest, WideBurstArtMapTest & PopcntBurstArtMapTest)
 mvn clean package
 
 # 3. Run JOL memory, node-distribution & build-time comparison
@@ -150,8 +182,13 @@ java --add-modules jdk.incubator.vector \
      --add-opens java.base/java.util=ALL-UNNAMED \
      --add-opens java.base/java.lang=ALL-UNNAMED \
      -cp target/benchmarks.jar io.github.maps.bench.WideBurstArtBenchmark 65536
+java --add-modules jdk.incubator.vector \
+     --add-opens java.base/java.util=ALL-UNNAMED \
+     --add-opens java.base/java.lang=ALL-UNNAMED \
+     -cp target/benchmarks.jar io.github.maps.bench.PopcntBurstArtBenchmark 65536
 
 # 4. Run JMH latency, scan & build benchmarks (-prof gc)
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar BurstArtBenchmark -prof gc
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar WideBurstArtBenchmark -prof gc
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar PopcntBurstArtBenchmark -prof gc
 ```

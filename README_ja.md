@@ -7,7 +7,7 @@
 非 JDK データ構造はすべて **形式検証ファースト（Formal-First）パイプライン** で開発しています：
 1. **Lean 4 形式モデル** — コア不変条件、ビットレベル符号化、代数・SWAR 最適化、および並行プロトコルを `sorry` ゼロ・標準公理のみで機械証明します。
 2. **Java 25 実装 & チューニング** — 証明済み設計を、フラットかつキャッシュ効率に優れた `VarHandle` SWAR / BMI2 (`Long.compress`) / `ByteVector` SIMD のゼロアロケーション・ホットパスへと落とし込みます。
-3. **厳密な検証 & 計測** — JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8スレッド並行ストレステスト（**260 テスト**）、OpenJDK **JOL** による構造・総ヒープメモリ解析、OpenJDK **JMH** によるレイテンシ／スループットおよび GC アロケーション（`-prof gc`）計測（`N = 16` ～ `1,048,576`）。
+3. **厳密な検証 & 計測** — JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8スレッド並行ストレステスト（**269 テスト**）、OpenJDK **JOL** による構造・総ヒープメモリ解析、OpenJDK **JMH** によるレイテンシ／スループットおよび GC アロケーション（`-prof gc`）計測（`N = 16` ～ `1,048,576`）。
 
 > - **13 種フルベンチマーク & JOL 結果（512k / 900k / 1M の L3→DRAM 境界を含む）**: [`docs/benchmark.md`](docs/benchmark.md)
 > - **設計ログ・最適化履歴・不採用実験の記録**: [`docs/experiments.md`](docs/experiments.md)
@@ -40,6 +40,7 @@
 | `StringArenaArtMap<V>` *（特化）* | 順序付き | キー吸収型 `Map<String, V>`（`byte[][] suffixArena` により `String` オブジェクト自体を破棄 + `ByteVector` `Node16`） | [`formal/art/`](formal/art/) | [`impl/art/StringArenaArtMap.java`](src/main/java/io/github/maps/impl/art/StringArenaArtMap.java) |
 | `BurstArtMap<V>` *（特化）* | 順序付き | 適応型 Burst-ART（Arena ART + 空きタグ `7` の 2 配列 SWAR `NodeWH`、O(1) 非整列 `put`、O(K) 基数 `burst`、ボトムアップ `compact` & 遅延 Suffix-HOPE） | [`formal/burstart/`](formal/burstart/) | [`impl/art/BurstArtMap.java`](src/main/java/io/github/maps/impl/art/BurstArtMap.java) |
 | `WideBurstArtMap<V>` *（特化）* | 順序付き | ワイド適応型 Burst-ART（`Node8` SWAR / `Node32` 2×128b SIMD / `Node128P` `POPCNT` / `Node256` + `TAG_NODEWH = 7`） | [`formal/burstart/`](formal/burstart/), [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/WideBurstArtMap.java`](src/main/java/io/github/maps/impl/art/WideBurstArtMap.java) |
+| `PopcntBurstArtMap<V>` *（特化）* | 順序付き | 可変幅 `NodeP` Burst-ART（SIMD不要 `SWAR8_VARP` 6/8タグ & `N4_N16_VARP` 7/8タグ、`40 + count×4 B` 可変 `POPCNT` + `TAG_NODEWH`） | [`formal/burstart/`](formal/burstart/), [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/PopcntBurstArtMap.java`](src/main/java/io/github/maps/impl/art/PopcntBurstArtMap.java) |
 | `WideArenaArtMap<V>` *（検証）* | 順序付き | 純粋 Arena-ART ノード構成比較テストベッド（`CLASSIC_4_16_48_256` vs `Node8` SWAR, `Node32` 2×128b/256b SIMD, `Node64P/128P` Bitmap+`POPCNT`, `Node64V`, 5 階層 `HYBRID_4_8_32_128P_256`） | [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/WideArenaArtMap.java`](src/main/java/io/github/maps/impl/art/WideArenaArtMap.java) |
 | `TwoLevelArenaArtMap<V>` *（特化）* | 順序付き | 単一トライ `Map<String, Map<String, V>>`（`k1+0x01+k2`、ゼロコピー `SubMapView` を C2 スカラ置換で `0 B/op` 化） | [`formal/art/`](formal/art/) | [`impl/art/TwoLevelArenaArtMap.java`](src/main/java/io/github/maps/impl/art/TwoLevelArenaArtMap.java) |
 | `CsrTwoLevelMap<V>` *（特化）* | 順序付き | 不変 CSR `Map<String, Map<String, V>>`（`first[]`, `offsets[]`, `second[]`, `values[]` — 計 5 オブジェクト、2 回の二分探索） | — | [`impl/csr/CsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/CsrTwoLevelMap.java) |
@@ -141,7 +142,7 @@
 │   ├── dataset/                    # 決定論的データセット生成器（INT, STR, UUID, SFDC_ID18, URL, ZIPF_TEXT, ZIPF_URL; 均等/Zipf/早期ミス/終端ミス）
 │   ├── disk/                       # 共通オンディスクストレージ層（DiskMap, Codec/Codecs, HopeStringCodec, FileChannel/MmapPageStore, BufferPool, SlottedPage, SlabPage）
 │   ├── impl/
-│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, WideBurstArtMap, WideArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper, VectorWideNodeHelper
+│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, WideBurstArtMap, PopcntBurstArtMap, WideArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper, VectorWideNodeHelper
 │   │   ├── bptree/                 # BPlusTreeEngine, BPlusTreeDiskMap, BPlusTreeConfig
 │   │   ├── csr/                    # SwissCsrStringMap（22 モード 1 階層）, CsrTwoLevelMap, HopeCsrTwoLevelMap, SwissCsrTwoLevelMap, RadixCsrTwoLevelMap
 │   │   ├── fsst/                   # FsstEncoder（FSST & OptFSST）, Fsst12Encoder（FSST12 & OptFSST12）
@@ -168,7 +169,7 @@
 mvn clean package
 ```
 
-全 260 件の JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8 スレッド並行ストレステストを実行し、シェード済み uber-jar `target/benchmarks.jar` を生成します。
+全 269 件の JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8 スレッド並行ストレステストを実行し、シェード済み uber-jar `target/benchmarks.jar` を生成します。
 
 ### 2. Lean 4 形式モデルの検証（Lean `v4.36.0`）
 
