@@ -206,6 +206,38 @@ class BurstArtMapTest {
         }
     }
 
+    @Test
+    void deferredFoldBuildsPureArtThenCompactsToNodeWh() {
+        Dataset ds = Dataset.generate(KeyType.ZIPF_TEXT, 4096);
+        BurstArtMap<Object> map = BurstArtMap.fromObjectArrays(ds.presentKeys, ds.values, 64, true);
+        TreeMap<String, Object> ref = new TreeMap<>();
+        for (int i = 0; i < ds.presentKeys.length; i++) {
+            ref.put((String) ds.presentKeys[i], ds.values[i]);
+        }
+        assertTrue(map.isDeferredFold());
+        assertEquals(0, map.nodeStats()[0], "deferredFold must not allocate NodeWH before compact()");
+        assertMapEquals(ref, map);
+
+        // Include UTF-8 key while still in deferredFold mode
+        map.put("日本語-deferred-key", 99999);
+        ref.put("日本語-deferred-key", 99999);
+        assertEquals(0, map.nodeStats()[0]);
+        assertMapEquals(ref, map);
+
+        map.compact();
+        assertFalse(map.isDeferredFold(), "compact() should exit deferredFold mode");
+        assertTrue(map.nodeStats()[0] > 0, "compact() should fold small subtrees into NodeWH");
+        assertMapEquals(ref, map);
+
+        // Post-compaction mutations work normally
+        for (int i = 0; i < 100; i++) {
+            String k = "post-compact-" + i;
+            map.put(k, i);
+            ref.put(k, i);
+        }
+        assertMapEquals(ref, map);
+    }
+
     private static <V> void assertMapEquals(TreeMap<String, V> ref, BurstArtMap<V> map) {
         assertEquals(ref.size(), map.size(), "size mismatch");
         for (Map.Entry<String, V> e : ref.entrySet()) {

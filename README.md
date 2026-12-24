@@ -7,7 +7,7 @@ An experimental lab for formally modeling, optimizing, implementing, and benchma
 Every non-JDK structure follows a **formal-first pipeline**:
 1. **Lean 4 formal model** — prove core invariants, bit-level encodings, and algebraic/SWAR optimizations with zero `sorry`s and standard axioms only.
 2. **Java 25 implementation & tuning** — translate verified designs into flat, cache-conscious, `VarHandle` SWAR / BMI2 (`Long.compress`) zero-allocation hot paths.
-3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**258 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
+3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**260 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
 
 > - **Full 13-way benchmark & JOL results (incl. 512k/900k/1M L3→DRAM crossover)**: [`docs/benchmark.md`](docs/benchmark.md)
 > - **Design log, optimization history & negative-result experiments**: [`docs/experiments.md`](docs/experiments.md)
@@ -168,7 +168,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 mvn clean package
 ```
 
-Runs all 258 JUnit 5 contract, fuzz, codec, diversity, persistence/reopen, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
+Runs all 260 JUnit 5 contract, fuzz, codec, diversity, persistence/reopen, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
 
 ### 2. Verify Lean 4 Formal Models (Lean `v4.36.0`)
 

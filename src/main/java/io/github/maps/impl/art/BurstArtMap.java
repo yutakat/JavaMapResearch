@@ -353,6 +353,7 @@ public final class BurstArtMap<V> extends AbstractMap<String, V> {
     }
 
     private final int burstLimit;
+    private boolean deferredFold;
     private int root;
     private int size;
     private boolean allFastAscii = true;
@@ -413,15 +414,35 @@ public final class BurstArtMap<V> extends AbstractMap<String, V> {
     }
 
     public BurstArtMap(int burstLimit) {
+        this(burstLimit, false);
+    }
+
+    /**
+     * Creates a {@code BurstArtMap} with optional {@code deferredFold} bulk-build mode.
+     * When {@code deferredFold} is {@code true}, {@link #put} inserts directly as a pure
+     * Arena-ART (zero {@code NodeWH} growth or bursting overhead) until {@link #compact()}
+     * folds all small subtrees ({@code 2 <= count <= burstLimit}) into exact-sized sorted
+     * {@code NodeWH}s in one pass and switches back to normal Burst-ART mode.
+     */
+    public BurstArtMap(int burstLimit, boolean deferredFold) {
         if (burstLimit < MIN_BURST_LIMIT || burstLimit > MAX_BURST_LIMIT) {
             throw new IllegalArgumentException(
                     "burstLimit must be in [" + MIN_BURST_LIMIT + ", " + MAX_BURST_LIMIT + "]: " + burstLimit);
         }
         this.burstLimit = burstLimit;
+        this.deferredFold = deferredFold;
     }
 
     public int burstLimit() {
         return burstLimit;
+    }
+
+    public boolean isDeferredFold() {
+        return deferredFold;
+    }
+
+    public void setDeferredFold(boolean deferredFold) {
+        this.deferredFold = deferredFold;
     }
 
     public SuffixMode suffixMode() {
@@ -445,10 +466,16 @@ public final class BurstArtMap<V> extends AbstractMap<String, V> {
 
     @SuppressWarnings("unchecked")
     public static <V> BurstArtMap<V> fromObjectArrays(Object[] keys, Object[] values, int burstLimit) {
+        return fromObjectArrays(keys, values, burstLimit, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <V> BurstArtMap<V> fromObjectArrays(
+            Object[] keys, Object[] values, int burstLimit, boolean deferredFold) {
         if (keys.length != values.length) {
             throw new IllegalArgumentException("keys and values length mismatch");
         }
-        BurstArtMap<V> map = new BurstArtMap<>(burstLimit);
+        BurstArtMap<V> map = new BurstArtMap<>(burstLimit, deferredFold);
         for (int i = 0; i < keys.length; i++) {
             map.put((String) keys[i], (V) values[i]);
         }
@@ -1053,8 +1080,8 @@ public final class BurstArtMap<V> extends AbstractMap<String, V> {
         }
         int oldRemLen = sufLen - lcp;
         int newRemLen = remNew - lcp;
-        // Fallback to Node4 if either suffix exceeds NodeWH packed length limit (8191 B)
-        if (oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
+        // Fallback to Node4 if deferredFold is active OR either suffix exceeds NodeWH limit (8191 B)
+        if (deferredFold || oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
             int bOld = (lcp < sufLen) ? (chunk[dataPos + lcp] & 0xFF) : 0;
             int bNew = (lcp < remNew) ? s.charAt(depth + lcp) : 0;
             if (sufLen > 0) {
@@ -1222,7 +1249,7 @@ public final class BurstArtMap<V> extends AbstractMap<String, V> {
         }
         int oldRemLen = sufLen - lcp;
         int newRemLen = remNew - lcp;
-        if (oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
+        if (deferredFold || oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
             int bOld = (lcp < sufLen) ? (chunk[dataPos + lcp] & 0xFF) : 0;
             int bNew = (lcp < remNew) ? (enc[depth + lcp] & 0xFF) : 0;
             if (sufLen > 0) {
@@ -1664,6 +1691,7 @@ public final class BurstArtMap<V> extends AbstractMap<String, V> {
     public void compact(SuffixMode mode) {
         Objects.requireNonNull(mode, "mode");
         if (root == TAG_EMPTY) {
+            this.deferredFold = false;
             this.suffixMode = mode;
             this.hopeEncoder = null;
             return;
@@ -1678,6 +1706,7 @@ public final class BurstArtMap<V> extends AbstractMap<String, V> {
         boolean savedFast = this.allFastAscii;
 
         clear();
+        this.deferredFold = false;
         this.allFastAscii = savedFast;
         this.size = n;
         this.root = buildSortedSubtree(rawKeys, vals, 0, n, 0);

@@ -109,7 +109,25 @@ Because `TAG_NODEWH = 7` already collapses ~99% of bottom `Node4`s, **[`WideBurs
 
 - **`WIDE_BURST_64_COMPACT`** sweeps `ZIPF_TEXT` (memory `62.47 B`, uniform `285.7 ns`, Zipf `224.8 ns`, late miss `206.1 ns`) and leads `ZIPF_URL` memory (`70.12 B`, beating `SAW_ART:RAW` `70.53 B`) & uniform hits (`363.1 ns`) by collapsing 100% of `Node48`s (`166` / `225`) into 1-hop `Node32`s with zero `Node4` regression.
 - **`BURST_64_COMPACT`** retains a ~10–15 ns edge on `UUID` (`Node16` 1-CL packing) and `DENSE_ASCII94` (`Node256` 1-load vs `Node128P` `POPCNT`).
-- **Warmed `buildDynamic` note**: in properly JIT-warmed JMH, `StringArenaArtMap` (`14.0–42.7 ms`) builds **1.4×–1.6× faster** than both Burst-ART variants (`20.5–62.0 ms`) due to `NodeWH` array growth + `burst()` copying.
+- **Warmed `buildDynamic` note**: in properly JIT-warmed JMH, `StringArenaArtMap` (`14.0–42.7 ms`) builds **1.4×–1.6× faster** than eager Burst-ART (`20.5–62.0 ms`) due to `NodeWH` array growth + `burst()` copying — which motivated `deferredFold` bulk-build mode below.
+
+### Deferred-Fold Bulk-Build Mode (`deferredFold = true` → `compact()`)
+Creating `new BurstArtMap<>(64, true)` or `new WideBurstArtMap<>(64, true)` inserts directly as pure Arena-ART (zero `NodeWH` resizing or bursting), then folds all small subtrees (`2..64`) into exact-sized sorted `NodeWH`s in one `compact()` pass and exits `deferredFold` mode (`N = 65,536`, JMH `-prof gc`):
+
+| Phase / Variant | `UUID` | `ZIPF_TEXT` | `ZIPF_URL` | `DENSE_ASCII94` |
+| :--- | :---: | :---: | :---: | :---: |
+| `STRING_ARENA_ART` *(put only)* | **18.6 ms** (`3.59 MB`) | 34.0 ms (`3.80 MB`) | **42.7 ms** (`4.28 MB`) | 13.9 ms (`3.02 MB`) |
+| `BURST_64` *(eager put only)* | 30.1 ms (`24.70 MB`) | 44.6 ms (`26.25 MB`) | 57.5 ms (`30.71 MB`) | 20.8 ms (`12.60 MB`) |
+| `WIDE_BURST_64` *(eager put only)* | 27.9 ms (`24.71 MB`) | 44.7 ms (`26.22 MB`) | 57.6 ms (`30.64 MB`) | 21.3 ms (`11.46 MB`) |
+| **`BURST_64` *(deferredFold put only)*** | 18.9 ms (`4.18 MB`) | 34.7 ms (`4.30 MB`) | 45.2 ms (`5.04 MB`) | 14.0 ms (`3.10 MB`) |
+| **`WIDE_BURST_64` *(deferredFold put only)*** | 19.7 ms (`4.07 MB`) | **31.4 ms** (`4.11 MB`) | 43.2 ms (`4.56 MB`) | **13.8 ms** (`2.70 MB`) |
+| `BURST_64` *(eager put + `compact()`)* | 41.0 ms (`32.62 MB`) | 64.8 ms (`35.03 MB`) | 80.7 ms (`41.83 MB`) | 32.9 ms (`18.13 MB`) |
+| `WIDE_BURST_64` *(eager put + `compact()`)* | 39.5 ms (`32.66 MB`) | 62.3 ms (`34.91 MB`) | 79.9 ms (`41.69 MB`) | 32.5 ms (`16.97 MB`) |
+| **`BURST_64` *(deferredFold + `compact()` )*** | **30.3 ms (`12.10 MB`)** | 53.4 ms (`13.07 MB`) | 63.9 ms (`16.16 MB`) | 23.6 ms (`8.63 MB`) |
+| **`WIDE_BURST_64` *(deferredFold + `compact()` )*** | 31.1 ms (`12.01 MB`) | **52.8 ms (`12.80 MB`)** | **61.8 ms (`15.61 MB`)** | **23.1 ms (`8.20 MB`)** |
+
+- **6× less build allocation** (`4.1–5.0 MB` vs `24.7–30.7 MB`) and **1.3×–1.6× faster `put()`**, matching or beating `StringArenaArtMap` (`WIDE_BURST_64` `deferredFold` wins `ZIPF_TEXT` `31.4 vs 34.0 ms` and `DENSE_ASCII94` `13.8 vs 13.9 ms`).
+- **Compacted for the price of uncompacted**: `deferredFold` + `compact()` finishes in ~the same time as eager `put()` *without* `compact()` while allocating **2× less total garbage** (`8.2–16.2 MB` vs `12.6–30.7 MB`), and beats eager `put()` + `compact()` by **1.2×–1.4×** in time and **2.1×–2.7×** in allocation.
 
 ---
 
@@ -120,7 +138,7 @@ Because `TAG_NODEWH = 7` already collapses ~99% of bottom `Node4`s, **[`WideBurs
 (cd formal/burstart && lake build)
 (cd formal/art && lake build)
 
-# 2. Build & run all 258 unit tests (incl. BurstArtMapTest & WideBurstArtMapTest)
+# 2. Build & run all 260 unit tests (incl. BurstArtMapTest & WideBurstArtMapTest)
 mvn clean package
 
 # 3. Run JOL memory, node-distribution & build-time comparison

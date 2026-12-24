@@ -118,6 +118,24 @@ class WideBurstArtMapTest {
         }
     }
 
+    @Test
+    void deferredFoldBuildsPureWideArtThenCompactsToNodeWh() {
+        Dataset ds = Dataset.generate(KeyType.ZIPF_TEXT, 4096);
+        WideBurstArtMap<Object> map = WideBurstArtMap.fromObjectArrays(ds.presentKeys, ds.values, 64, true);
+        TreeMap<String, Object> ref = new TreeMap<>();
+        for (int i = 0; i < ds.presentKeys.length; i++) {
+            ref.put((String) ds.presentKeys[i], ds.values[i]);
+        }
+        assertTrue(map.isDeferredFold());
+        assertEquals(0, map.nodeStats()[0], "deferredFold must not allocate NodeWH before compact()");
+        assertMapEquals(ref, map);
+
+        map.compact();
+        assertFalse(map.isDeferredFold());
+        assertTrue(map.nodeStats()[0] > 0, "compact() should fold small subtrees into NodeWH");
+        assertMapEquals(ref, map);
+    }
+
     private static <V> void assertMapEquals(TreeMap<String, V> ref, WideBurstArtMap<V> map) {
         assertEquals(ref.size(), map.size());
         for (Map.Entry<String, V> e : ref.entrySet()) {

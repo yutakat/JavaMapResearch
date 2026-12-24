@@ -254,6 +254,7 @@ public final class WideBurstArtMap<V> extends AbstractMap<String, V> {
     }
 
     private final int burstLimit;
+    private boolean deferredFold;
     private int root;
     private int size;
     private boolean allFastAscii = true;
@@ -292,10 +293,23 @@ public final class WideBurstArtMap<V> extends AbstractMap<String, V> {
     }
 
     public WideBurstArtMap(int burstLimit) {
+        this(burstLimit, false);
+    }
+
+    public WideBurstArtMap(int burstLimit, boolean deferredFold) {
         if (burstLimit < MIN_BURST_LIMIT || burstLimit > MAX_BURST_LIMIT) {
             throw new IllegalArgumentException("burstLimit out of range: " + burstLimit);
         }
         this.burstLimit = burstLimit;
+        this.deferredFold = deferredFold;
+    }
+
+    public boolean isDeferredFold() {
+        return deferredFold;
+    }
+
+    public void setDeferredFold(boolean deferredFold) {
+        this.deferredFold = deferredFold;
     }
 
     public SuffixMode suffixMode() {
@@ -304,7 +318,13 @@ public final class WideBurstArtMap<V> extends AbstractMap<String, V> {
 
     @SuppressWarnings("unchecked")
     public static <V> WideBurstArtMap<V> fromObjectArrays(Object[] keys, Object[] values, int burstLimit) {
-        WideBurstArtMap<V> map = new WideBurstArtMap<>(burstLimit);
+        return fromObjectArrays(keys, values, burstLimit, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <V> WideBurstArtMap<V> fromObjectArrays(
+            Object[] keys, Object[] values, int burstLimit, boolean deferredFold) {
+        WideBurstArtMap<V> map = new WideBurstArtMap<>(burstLimit, deferredFold);
         for (int i = 0; i < keys.length; i++) {
             map.put((String) keys[i], (V) values[i]);
         }
@@ -825,7 +845,7 @@ public final class WideBurstArtMap<V> extends AbstractMap<String, V> {
         }
         int oldRemLen = sufLen - lcp;
         int newRemLen = remNew - lcp;
-        if (oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
+        if (deferredFold || oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
             int bOld = (lcp < sufLen) ? (chunk[dataPos + lcp] & 0xFF) : 0;
             int bNew = (lcp < remNew) ? s.charAt(depth + lcp) : 0;
             if (sufLen > 0) trimLeafSuffix(leafId, off, sufLen, (bOld == 0) ? sufLen : (lcp + 1));
@@ -899,7 +919,7 @@ public final class WideBurstArtMap<V> extends AbstractMap<String, V> {
         }
         int oldRemLen = sufLen - lcp;
         int newRemLen = remNew - lcp;
-        if (oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
+        if (deferredFold || oldRemLen > WH_LEN_MASK || newRemLen > WH_LEN_MASK) {
             int bOld = (lcp < sufLen) ? (chunk[dataPos + lcp] & 0xFF) : 0;
             int bNew = (lcp < remNew) ? (enc[depth + lcp] & 0xFF) : 0;
             if (sufLen > 0) trimLeafSuffix(leafId, off, sufLen, (bOld == 0) ? sufLen : (lcp + 1));
@@ -1290,6 +1310,7 @@ public final class WideBurstArtMap<V> extends AbstractMap<String, V> {
     public void compact(SuffixMode mode) {
         Objects.requireNonNull(mode, "mode");
         if (root == TAG_EMPTY) {
+            this.deferredFold = false;
             this.suffixMode = mode;
             this.hopeEncoder = null;
             return;
@@ -1301,6 +1322,7 @@ public final class WideBurstArtMap<V> extends AbstractMap<String, V> {
         collectAllRawSorted(root, new byte[256], 0, rawKeys, vals, cursor);
         boolean savedFast = this.allFastAscii;
         clear();
+        this.deferredFold = false;
         this.allFastAscii = savedFast;
         this.size = n;
         this.root = buildSortedSubtree(rawKeys, vals, 0, n, 0);

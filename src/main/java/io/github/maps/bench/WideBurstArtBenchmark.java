@@ -177,8 +177,40 @@ public class WideBurstArtBenchmark {
     public int buildDynamic(BenchState s, Blackhole bh) {
         Map<String, Object> m = switch (s.subject) {
             case STRING_ARENA_ART -> StringArenaArtMap.fromObjectArrays(s.buildKeys, s.buildVals);
-            case BURST_64_DYN, BURST_64_COMPACT -> BurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64);
-            case WIDE_BURST_64_DYN, WIDE_BURST_64_COMPACT -> WideBurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64);
+            case BURST_64_DYN -> BurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, false);
+            case WIDE_BURST_64_DYN -> WideBurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, false);
+            case BURST_64_COMPACT -> BurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, true);
+            case WIDE_BURST_64_COMPACT -> WideBurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, true);
+        };
+        bh.consume(m);
+        return m.size();
+    }
+
+    @Benchmark
+    @OutputTimeUnit(TimeUnit.MILLISECONDS)
+    public int buildAndCompact(BenchState s, Blackhole bh) {
+        Map<String, Object> m = switch (s.subject) {
+            case STRING_ARENA_ART -> StringArenaArtMap.fromObjectArrays(s.buildKeys, s.buildVals);
+            case BURST_64_DYN -> {
+                BurstArtMap<Object> b = BurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, false);
+                b.compact();
+                yield b;
+            }
+            case WIDE_BURST_64_DYN -> {
+                WideBurstArtMap<Object> w = WideBurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, false);
+                w.compact();
+                yield w;
+            }
+            case BURST_64_COMPACT -> {
+                BurstArtMap<Object> b = BurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, true);
+                b.compact();
+                yield b;
+            }
+            case WIDE_BURST_64_COMPACT -> {
+                WideBurstArtMap<Object> w = WideBurstArtMap.fromObjectArrays(s.buildKeys, s.buildVals, 64, true);
+                w.compact();
+                yield w;
+            }
         };
         bh.consume(m);
         return m.size();
