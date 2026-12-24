@@ -7,7 +7,7 @@ An experimental lab for formally modeling, optimizing, implementing, and benchma
 Every non-JDK structure follows a **formal-first pipeline**:
 1. **Lean 4 formal model** — prove core invariants, bit-level encodings, and algebraic/SWAR optimizations with zero `sorry`s and standard axioms only.
 2. **Java 25 implementation & tuning** — translate verified designs into flat, cache-conscious, `VarHandle` SWAR / BMI2 (`Long.compress`) zero-allocation hot paths.
-3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**269 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
+3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**274 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
 
 > - **Full 13-way benchmark & JOL results (incl. 512k/900k/1M L3→DRAM crossover)**: [`docs/benchmark.md`](docs/benchmark.md)
 > - **Design log, optimization history & negative-result experiments**: [`docs/experiments.md`](docs/experiments.md)
@@ -41,6 +41,7 @@ All 13 variants are registered in [`MapVariant`](src/main/java/io/github/maps/va
 | `BurstArtMap<V>` *(specialized)* | Ordered | Adaptive Burst-ART (Arena ART + `TAG_NODEWH = 7` 2-array SWAR burst leaf, O(1) unsorted `put`, O(K) radix `burst`, bottom-up `compact` & lazy Suffix-HOPE) | [`formal/burstart/`](formal/burstart/) | [`impl/art/BurstArtMap.java`](src/main/java/io/github/maps/impl/art/BurstArtMap.java) |
 | `WideBurstArtMap<V>` *(specialized)* | Ordered | Wide Adaptive Burst-ART (`Node8` SWAR / `Node32` 2×128b SIMD / `Node128P` `POPCNT` / `Node256` + `TAG_NODEWH = 7`) | [`formal/burstart/`](formal/burstart/), [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/WideBurstArtMap.java`](src/main/java/io/github/maps/impl/art/WideBurstArtMap.java) |
 | `PopcntBurstArtMap<V>` *(specialized)* | Ordered | Variable-`NodeP` Burst-ART (zero-SIMD `SWAR8_VARP` 6/8 tags & `N4_N16_VARP` 7/8 tags; `40 + count×4 B` exact-sized `POPCNT` + `TAG_NODEWH`) | [`formal/burstart/`](formal/burstart/), [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/PopcntBurstArtMap.java`](src/main/java/io/github/maps/impl/art/PopcntBurstArtMap.java) |
+| `BitmapBTreeMap<V>` *(specialized)* | Ordered | Two-node-type Bitmap B-Tree (`KIND_NODEPR` range-bitmap inclusive-rank routing + `KIND_NODEWH` flat leaf; ~68% dynamic fill) | [`formal/bitmapbtree/`](formal/bitmapbtree/) | [`impl/art/BitmapBTreeMap.java`](src/main/java/io/github/maps/impl/art/BitmapBTreeMap.java) |
 | `WideArenaArtMap<V>` *(study)* | Ordered | Pure Arena-ART node-geometry testbed (`CLASSIC_4_16_48_256` vs. `Node8` SWAR, `Node32` 2×128b/256b SIMD, `Node64P/128P` Bitmap+`POPCNT`, `Node64V`, & 5-tier `HYBRID_4_8_32_128P_256`) | [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/WideArenaArtMap.java`](src/main/java/io/github/maps/impl/art/WideArenaArtMap.java) |
 | `TwoLevelArenaArtMap<V>` *(specialized)* | Ordered | Single-trie `Map<String, Map<String, V>>` (`k1+0x01+k2`, zero-copy `SubMapView` scalar-replaced to `0 B/op`) | [`formal/art/`](formal/art/) | [`impl/art/TwoLevelArenaArtMap.java`](src/main/java/io/github/maps/impl/art/TwoLevelArenaArtMap.java) |
 | `CsrTwoLevelMap<V>` *(specialized)* | Ordered | Immutable CSR `Map<String, Map<String, V>>` (`first[]`, `offsets[]`, `second[]`, `values[]` — 5 objects, 2 binary searches) | — | [`impl/csr/CsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/CsrTwoLevelMap.java) |
@@ -142,7 +143,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 │   ├── dataset/                    # Deterministic KeyType / Dataset generators (INT, STR, UUID, SFDC_ID18, URL, ZIPF_TEXT, ZIPF_URL; uniform/Zipf/early-miss/late-miss probes)
 │   ├── disk/                       # Shared on-disk storage layer (DiskMap, OrderedByteStore, Codec/Codecs, HopeStringCodec, PageStore, FileChannel/Mmap/InMemoryPageStore, BufferPool, SlottedPage, SlabPage, DiskMapVariant)
 │   ├── impl/
-│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, WideBurstArtMap, PopcntBurstArtMap, WideArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper, VectorWideNodeHelper
+│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, WideBurstArtMap, PopcntBurstArtMap, BitmapBTreeMap, WideArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper, VectorWideNodeHelper
 │   │   ├── bptree/                 # BPlusTreeEngine, BPlusTreeDiskMap, BPlusTreeConfig
 │   │   ├── csr/                    # SwissCsrStringMap (22-mode 1-level), CsrTwoLevelMap, HopeCsrTwoLevelMap, SwissCsrTwoLevelMap, RadixCsrTwoLevelMap
 │   │   ├── fsst/                   # FsstEncoder (FSST & OptFSST), Fsst12Encoder (FSST12 & OptFSST12)
@@ -169,7 +170,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 mvn clean package
 ```
 
-Runs all 269 JUnit 5 contract, fuzz, codec, diversity, persistence/reopen, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
+Runs all 274 JUnit 5 contract, fuzz, codec, diversity, persistence/reopen, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
 
 ### 2. Verify Lean 4 Formal Models (Lean `v4.36.0`)
 

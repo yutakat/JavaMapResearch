@@ -163,14 +163,48 @@ Benchmarked in [`PopcntBurstArtBenchmark.java`](../src/main/java/io/github/maps/
 
 ---
 
-## 8. Reproducing the Results
+## 8. `BitmapBTreeMap<V>` (`NodePR` + `NodeWH` Bitmap B-Tree)
+
+**[BitmapBTreeMap.java](../src/main/java/io/github/maps/impl/art/BitmapBTreeMap.java)** is a standalone **two-node-type** Bitmap B-Tree (formally verified in [`formal/bitmapbtree/BitmapBTree/Model.lean`](../formal/bitmapbtree/BitmapBTree/Model.lean), **6/6 Lake jobs**, 0 `sorry`s):
+- **`KIND_NODEPR`**: 4-byte-aligned range-bitmap internal node (`[0..3] header | [4..35] 256-bit bitmap | [36..] ceil4(prefixLen) | count×4 B children | optional 4 B terminalValId`) with bit `0 == 1` always and inclusive-rank range routing (`popcount(0..b) - 1`). Non-root `NodePR` children occupy width-1 slots `[lo, lo]` with `prefixLen >= 1 && prefix[0] == lo` (guaranteed termination without `NodeP`).
+- **`KIND_NODEWH`**: flat unsorted leaf (`B = 64` or `B = 32`, storing suffixes from `d_out`). Case B median boundary splits achieve true B-Tree **`ln 2 ≈ 68%` dynamic leaf fill** without arbitrary skew thresholds.
+
+Benchmarked purely against in-memory maps in [`BitmapBTreeBenchmark.java`](../src/main/java/io/github/maps/bench/BitmapBTreeBenchmark.java) (`N = 65,536`, `-prof gc`, `0.00 B/op` lookups):
+
+### JOL Memory & Leaf Fill (`Total B/ent`, incl. 16 B values)
+| Variant | `UUID` | `URL` | `INTEGER` | `DENSE_ASCII94` | `ZIPF_TEXT` | Avg Leaf Fill |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`BITMAP_BTREE_64`** *(dyn)* | **67.97 B** | **52.35 B** | **37.51 B** | **51.99 B** | **64.23 B** | **63.9%–68.4%** (`~43/64`) |
+| `BITMAP_BTREE_32` *(dyn)* | 72.14 B | 54.83 B | 40.12 B | 58.00 B | 67.32 B | **62.2%–70.9%** (`~22/32`) |
+| `BURST_64_DYN` *(4/16/48/256)* | 70.74 B | 61.24 B | 37.57 B | 55.48 B | 69.74 B | 13%–47% |
+| `SWAR8_VARP_DYN` *(8/NodeP)* | 71.11 B | 61.28 B | 38.26 B | 54.65 B | 69.37 B | 13%–47% |
+| `SWAR8_VARP_COMPACT` *(ref)* | 63.76 B | 55.95 B | 34.52 B | 49.47 B | 62.20 B | 13%–48% |
+| `TREE_MAP` *(JDK ref)* | 136.00 B | 226.51 B | 112.00 B | 120.00 B | 135.89 B | — |
+
+### JMH `-prof gc` Latency & Full Scan (`UUID` / `URL` / `INTEGER` / `DENSE_ASCII94` / `ZIPF_TEXT`)
+| Variant | `getHit` (ns) | `getMiss` (ns) | `iterateForEach` (ms) |
+| :--- | :---: | :---: | :---: |
+| **`BITMAP_BTREE_64`** | 258 / **444** / 255 / 176 / 334 | 160 / 369 / 182 / 115 / 232 | **2.56 / 4.48 / 2.36 / 2.53 / 4.94** |
+| **`BITMAP_BTREE_32`** | 241 / **443** / 252 / 185 / 354 | 150 / **362** / 176 / 114 / 237 | 3.12 / 4.85 / 2.50 / 2.75 / 4.89 |
+| `BURST_64_DYN` | 230 / 454 / 203 / 154 / 329 | 111 / 380 / 109 / 67 / 229 | 4.65 / 5.89 / 3.55 / 3.94 / 6.09 |
+| `SWAR8_VARP_DYN` | 222 / 462 / 202 / 156 / 333 | 110 / 379 / 110 / 71 / 226 | 4.72 / 6.16 / 3.54 / 4.18 / 6.20 |
+| **`SWAR8_VARP_COMPACT`** | **189 / 424 / 177 / 129 / 289** | **98** / 366 / **106 / 64 / 206** | 4.32 / 5.99 / 3.68 / 4.06 / 6.28 |
+| `TREE_MAP` *(retains `String`s)* | 497 / 758 / 491 / 395 / 531 | 668 / 984 / 617 / 465 / 708 | 3.03 / **2.42 / 2.06 / 2.09 / 3.15** |
+
+- **`BITMAP_BTREE_64`** beats both `BURST_64_DYN` and `SWAR8_VARP_DYN` on **dynamic memory across all 5/5 datasets** (`52.35 vs 61.24 B` on `URL`, beating even compacted `SWAR8_VARP_COMPACT` `55.95 B`!) and runs **`iterateForEach` 1.23×–1.84× faster** (`2.36–4.94 ms` vs `3.54–6.28 ms`), while also winning `URL` dynamic lookups (`444 / 369 ns` vs `454 / 380 ns`).
+- **`SWAR8_VARP` / `BurstArtMap`** remain 20–65 ns faster on uniform-key point lookups (`UUID`, `INTEGER`, `DENSE_ASCII94`) due to smaller leaves (~16–30 vs ~43 keys).
+
+---
+
+## 9. Reproducing the Results
 
 ```bash
-# 1. Verify Lean 4 proofs (BurstArt/Model.lean & Art/WideNodes.lean)
+# 1. Verify Lean 4 proofs (BurstArt/Model.lean, Art/WideNodes.lean & BitmapBTree/Model.lean)
 (cd formal/burstart && lake build)
 (cd formal/art && lake build)
+(cd formal/bitmapbtree && lake build)
 
-# 2. Build & run all 269 unit tests (incl. BurstArtMapTest, WideBurstArtMapTest & PopcntBurstArtMapTest)
+# 2. Build & run all 274 unit tests (incl. BurstArtMapTest, WideBurstArtMapTest, PopcntBurstArtMapTest & BitmapBTreeMapTest)
 mvn clean package
 
 # 3. Run JOL memory, node-distribution & build-time comparison
@@ -186,9 +220,14 @@ java --add-modules jdk.incubator.vector \
      --add-opens java.base/java.util=ALL-UNNAMED \
      --add-opens java.base/java.lang=ALL-UNNAMED \
      -cp target/benchmarks.jar io.github.maps.bench.PopcntBurstArtBenchmark 65536
+java --add-modules jdk.incubator.vector \
+     --add-opens java.base/java.util=ALL-UNNAMED \
+     --add-opens java.base/java.lang=ALL-UNNAMED \
+     -cp target/benchmarks.jar io.github.maps.bench.BitmapBTreeBenchmark 65536
 
 # 4. Run JMH latency, scan & build benchmarks (-prof gc)
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar BurstArtBenchmark -prof gc
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar WideBurstArtBenchmark -prof gc
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar PopcntBurstArtBenchmark -prof gc
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar BitmapBTreeBenchmark -prof gc
 ```

@@ -1,0 +1,5 @@
+name = "bitmapbtree"
+defaultTargets = ["BitmapBTree"]
+
+[[lean_lib]]
+name = "BitmapBTree"
