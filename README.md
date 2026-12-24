@@ -7,7 +7,7 @@ An experimental lab for formally modeling, optimizing, implementing, and benchma
 Every non-JDK structure follows a **formal-first pipeline**:
 1. **Lean 4 formal model** — prove core invariants, bit-level encodings, and algebraic/SWAR optimizations with zero `sorry`s and standard axioms only.
 2. **Java 25 implementation & tuning** — translate verified designs into flat, cache-conscious, `VarHandle` SWAR / BMI2 (`Long.compress`) zero-allocation hot paths.
-3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**233 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
+3. **Rigorous verification & measurement** — JUnit 5 contract, fuzz & 8-thread concurrency stress tests (**248 tests**), OpenJDK **JOL** structural & total-heap memory analysis, and OpenJDK **JMH** latency/throughput + GC allocation (`-prof gc`) benchmarks (from `N = 16` up to `N = 1,048,576`).
 
 > - **Full 13-way benchmark & JOL results (incl. 512k/900k/1M L3→DRAM crossover)**: [`docs/benchmark.md`](docs/benchmark.md)
 > - **Design log, optimization history & negative-result experiments**: [`docs/experiments.md`](docs/experiments.md)
@@ -16,6 +16,7 @@ Every non-JDK structure follows a **formal-first pipeline**:
 > - **String codec benchmark (`FSST`/`FSST12`, `OptFSST`/`OptFSST12`, `OptHOPE`, `OnPair`/`OnPair16` (+DP), `OnPair16-HOPE` — 22-mode CSR study)**: [`docs/codec-benchmark.md`](docs/codec-benchmark.md)
 > - **Mutable key-absorbing Suffix-HOPE ArtWormhole (`StringArtWormholeMap<V>`)**: [`docs/string-artwormhole-benchmark.md`](docs/string-artwormhole-benchmark.md)
 > - **Adaptive Burst-ART (`BurstArtMap<V>`: Arena ART + `TAG_NODEWH` burst leaf)**: [`docs/burstart-benchmark.md`](docs/burstart-benchmark.md)
+> - **Pure Arena-ART node-geometry study (`WideArenaArtMap<V>`: `Node8` SWAR, `Node32` SIMD, `Node64P/128P` `POPCNT`, `Node64V`)**: [`docs/wide-node-benchmark.md`](docs/wide-node-benchmark.md)
 > - **Workload diversity benchmark (`ZIPF_TEXT`, `ZIPF_URL`, Zipf($\theta=0.99$) hits, Early vs. Late misses)**: [`docs/workload-diversity.md`](docs/workload-diversity.md)
 > - **Two-level map benchmark (`Map<String, Map<String, Object>>`)**: [`docs/two-level-benchmark.md`](docs/two-level-benchmark.md)
 > - **Concurrent maps benchmark (`ConcurrentSwissHashMap`, `ConcurrentArtOlcMap` & `ArenaConcurrentArtOlcMap` vs. `ConcurrentHashMap` & `ConcurrentSkipListMap`)**: [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)
@@ -38,6 +39,7 @@ All 13 variants are registered in [`MapVariant`](src/main/java/io/github/maps/va
 | `ArenaConcurrentArtOlcMap<K, V>` *(concurrent)* | Ordered | Arena-packed *ART-OLC* (`byte[][]` slabs + `ByteVector` `Node16` + parallel 32-bit `int[][] vers` + 16-stripe zero-GC `FreeStripePool`) | [`formal/artolc/`](formal/artolc/) | [`impl/art/ArenaConcurrentArtOlcMap.java`](src/main/java/io/github/maps/impl/art/ArenaConcurrentArtOlcMap.java) |
 | `StringArenaArtMap<V>` *(specialized)* | Ordered | Key-absorbing `Map<String, V>` (drops `String` objects via `byte[][] suffixArena` + `ByteVector` `Node16`) | [`formal/art/`](formal/art/) | [`impl/art/StringArenaArtMap.java`](src/main/java/io/github/maps/impl/art/StringArenaArtMap.java) |
 | `BurstArtMap<V>` *(specialized)* | Ordered | Adaptive Burst-ART (Arena ART + `TAG_NODEWH = 7` 2-array SWAR burst leaf, O(1) unsorted `put`, O(K) radix `burst`, bottom-up `compact` & lazy Suffix-HOPE) | [`formal/burstart/`](formal/burstart/) | [`impl/art/BurstArtMap.java`](src/main/java/io/github/maps/impl/art/BurstArtMap.java) |
+| `WideArenaArtMap<V>` *(study)* | Ordered | Pure Arena-ART node-geometry testbed (`CLASSIC_4_16_48_256` vs. `Node8` SWAR, `Node32` 2×128b/256b SIMD, `Node64P/128P` Bitmap+`POPCNT`, `Node64V`, & 5-tier `HYBRID_4_8_32_128P_256`) | [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/WideArenaArtMap.java`](src/main/java/io/github/maps/impl/art/WideArenaArtMap.java) |
 | `TwoLevelArenaArtMap<V>` *(specialized)* | Ordered | Single-trie `Map<String, Map<String, V>>` (`k1+0x01+k2`, zero-copy `SubMapView` scalar-replaced to `0 B/op`) | [`formal/art/`](formal/art/) | [`impl/art/TwoLevelArenaArtMap.java`](src/main/java/io/github/maps/impl/art/TwoLevelArenaArtMap.java) |
 | `CsrTwoLevelMap<V>` *(specialized)* | Ordered | Immutable CSR `Map<String, Map<String, V>>` (`first[]`, `offsets[]`, `second[]`, `values[]` — 5 objects, 2 binary searches) | — | [`impl/csr/CsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/CsrTwoLevelMap.java) |
 | `HopeCsrTwoLevelMap<V>` *(specialized)* | Ordered | Key-absorbing byte-packed / HOPE (`RAW`, `SINGLE_CHAR`, `ALM`) CSR + 64-bit `LONG_BE` SWAR binary search | [`formal/hope/`](formal/hope/) | [`impl/csr/HopeCsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/HopeCsrTwoLevelMap.java) |
@@ -115,6 +117,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 │   ├── long-text-benchmark.md      # Prefix compression study on UUID, SFDC_ID18, and URL keys
 │   ├── string-artwormhole-benchmark.md # Mutable key-absorbing Suffix-HOPE StringArtWormholeMap (ART-fold vs. pre-sampled bulk/dynamic)
 │   ├── two-level-benchmark.md      # Two-level Map<String, Map<String, Object>> study (sparse/balanced/dense)
+│   ├── wide-node-benchmark.md      # Pure Arena-ART node-geometry study (Node8 SWAR, Node32 SIMD, Node64P/128P POPCNT, Node64V)
 │   └── workload-diversity.md       # Zipfian text (ZIPF_TEXT, ZIPF_URL), Zipf(0.99) access skew & Early vs. Late miss study
 ├── formal/
 │   ├── art/                        # Lean 4 model for Adaptive Radix Tree (Node4/16/48/256, optimistic prefix8, collapse)
@@ -133,11 +136,11 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 │   ├── wormhole/                   # Lean 4 model for Wormhole (Bitmap256, Prefix16, incremental split/merge)
 │   └── openaddr/                   # Lean 4 model for Elastic, Funnel, SwissTable, and Bucketed Cuckoo
 ├── src/main/java/io/github/maps/
-│   ├── bench/                      # JMH suites (Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, CodecCsr, StringArtWormhole, BurstArt, WorkloadDiversity, TwoLevel, ConcurrentOrdered, DiskBPlusTree, DiskUrlHope)
+│   ├── bench/                      # JMH suites (Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, CodecCsr, StringArtWormhole, BurstArt, WideArenaArt, WorkloadDiversity, TwoLevel, ConcurrentOrdered, DiskBPlusTree, DiskUrlHope)
 │   ├── dataset/                    # Deterministic KeyType / Dataset generators (INT, STR, UUID, SFDC_ID18, URL, ZIPF_TEXT, ZIPF_URL; uniform/Zipf/early-miss/late-miss probes)
 │   ├── disk/                       # Shared on-disk storage layer (DiskMap, OrderedByteStore, Codec/Codecs, HopeStringCodec, PageStore, FileChannel/Mmap/InMemoryPageStore, BufferPool, SlottedPage, SlabPage, DiskMapVariant)
 │   ├── impl/
-│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper
+│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, WideArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper, VectorWideNodeHelper
 │   │   ├── bptree/                 # BPlusTreeEngine, BPlusTreeDiskMap, BPlusTreeConfig
 │   │   ├── csr/                    # SwissCsrStringMap (22-mode 1-level), CsrTwoLevelMap, HopeCsrTwoLevelMap, SwissCsrTwoLevelMap, RadixCsrTwoLevelMap
 │   │   ├── fsst/                   # FsstEncoder (FSST & OptFSST), Fsst12Encoder (FSST12 & OptFSST12)
@@ -164,7 +167,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 mvn clean package
 ```
 
-Runs all 233 JUnit 5 contract, fuzz, codec, diversity, persistence/reopen, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
+Runs all 248 JUnit 5 contract, fuzz, codec, diversity, persistence/reopen, and 8-thread concurrency stress tests and builds the shaded uber-jar `target/benchmarks.jar`.
 
 ### 2. Verify Lean 4 Formal Models (Lean `v4.36.0`)
 
@@ -228,6 +231,10 @@ java --add-modules jdk.incubator.vector -jar target/benchmarks.jar StringArtWorm
 # Adaptive Burst-ART (BurstArtMap: Arena ART + TAG_NODEWH burst leaf) JOL & JMH benchmark
 java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.BurstArtBenchmark 65536
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar BurstArtBenchmark -prof gc
+
+# Pure Arena-ART node-geometry study (Node8 SWAR, Node32 SIMD, Node64P/128P POPCNT, Node64V)
+java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.WideArenaArtBenchmark 65536
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar WideArenaArtBenchmark -prof gc
 
 # Workload diversity benchmark (ZIPF_TEXT / ZIPF_URL JOL + Uniform vs. Zipf hits & Early vs. Late misses)
 java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.WorkloadDiversityBenchmark

@@ -7,7 +7,7 @@
 非 JDK データ構造はすべて **形式検証ファースト（Formal-First）パイプライン** で開発しています：
 1. **Lean 4 形式モデル** — コア不変条件、ビットレベル符号化、代数・SWAR 最適化、および並行プロトコルを `sorry` ゼロ・標準公理のみで機械証明します。
 2. **Java 25 実装 & チューニング** — 証明済み設計を、フラットかつキャッシュ効率に優れた `VarHandle` SWAR / BMI2 (`Long.compress`) / `ByteVector` SIMD のゼロアロケーション・ホットパスへと落とし込みます。
-3. **厳密な検証 & 計測** — JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8スレッド並行ストレステスト（**233 テスト**）、OpenJDK **JOL** による構造・総ヒープメモリ解析、OpenJDK **JMH** によるレイテンシ／スループットおよび GC アロケーション（`-prof gc`）計測（`N = 16` ～ `1,048,576`）。
+3. **厳密な検証 & 計測** — JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8スレッド並行ストレステスト（**248 テスト**）、OpenJDK **JOL** による構造・総ヒープメモリ解析、OpenJDK **JMH** によるレイテンシ／スループットおよび GC アロケーション（`-prof gc`）計測（`N = 16` ～ `1,048,576`）。
 
 > - **13 種フルベンチマーク & JOL 結果（512k / 900k / 1M の L3→DRAM 境界を含む）**: [`docs/benchmark.md`](docs/benchmark.md)
 > - **設計ログ・最適化履歴・不採用実験の記録**: [`docs/experiments.md`](docs/experiments.md)
@@ -16,6 +16,7 @@
 > - **文字列コーデックベンチマーク（`FSST`/`12`, `OptFSST`/`12`, `OptHOPE`, `OnPair`/`16` (+DP), `OnPair16-HOPE` — 22 モード CSR 検証）**: [`docs/codec-benchmark.md`](docs/codec-benchmark.md)
 > - **可変キー吸収 Suffix-HOPE ArtWormhole ベンチマーク（`StringArtWormholeMap<V>`）**: [`docs/string-artwormhole-benchmark.md`](docs/string-artwormhole-benchmark.md)
 > - **適応型 Burst-ART ベンチマーク（`BurstArtMap<V>`: Arena ART + `TAG_NODEWH` バーストリーフ）**: [`docs/burstart-benchmark.md`](docs/burstart-benchmark.md)
+> - **純粋 Arena-ART ノード構成比較（`WideArenaArtMap<V>`: `Node8` SWAR, `Node32` SIMD, `Node64P/128P` `POPCNT`, `Node64V`）**: [`docs/wide-node-benchmark.md`](docs/wide-node-benchmark.md)
 > - **ワークロード多様性ベンチマーク（Zipf 分布テキスト `ZIPF_TEXT`/`ZIPF_URL`、Zipf($\theta=0.99$) ヒット、早期 vs 終端ミス）**: [`docs/workload-diversity.md`](docs/workload-diversity.md)
 > - **2 階層マップベンチマーク（`Map<String, Map<String, Object>>`）**: [`docs/two-level-benchmark.md`](docs/two-level-benchmark.md)
 > - **並行マップベンチマーク（`ConcurrentSwissHashMap`, `ConcurrentArtOlcMap`, `ArenaConcurrentArtOlcMap` vs. `ConcurrentHashMap` & `ConcurrentSkipListMap`）**: [`docs/concurrent-benchmark.md`](docs/concurrent-benchmark.md)
@@ -38,6 +39,7 @@
 | `ArenaConcurrentArtOlcMap<K, V>` *（並行）* | 順序付き | アリーナ集約 *ART-OLC*（`byte[][]` スラブ + `ByteVector` `Node16` + 並列 32bit `int[][] vers` + 16 ストライプ zero-GC `FreeStripePool`） | [`formal/artolc/`](formal/artolc/) | [`impl/art/ArenaConcurrentArtOlcMap.java`](src/main/java/io/github/maps/impl/art/ArenaConcurrentArtOlcMap.java) |
 | `StringArenaArtMap<V>` *（特化）* | 順序付き | キー吸収型 `Map<String, V>`（`byte[][] suffixArena` により `String` オブジェクト自体を破棄 + `ByteVector` `Node16`） | [`formal/art/`](formal/art/) | [`impl/art/StringArenaArtMap.java`](src/main/java/io/github/maps/impl/art/StringArenaArtMap.java) |
 | `BurstArtMap<V>` *（特化）* | 順序付き | 適応型 Burst-ART（Arena ART + 空きタグ `7` の 2 配列 SWAR `NodeWH`、O(1) 非整列 `put`、O(K) 基数 `burst`、ボトムアップ `compact` & 遅延 Suffix-HOPE） | [`formal/burstart/`](formal/burstart/) | [`impl/art/BurstArtMap.java`](src/main/java/io/github/maps/impl/art/BurstArtMap.java) |
+| `WideArenaArtMap<V>` *（検証）* | 順序付き | 純粋 Arena-ART ノード構成比較テストベッド（`CLASSIC_4_16_48_256` vs `Node8` SWAR, `Node32` 2×128b/256b SIMD, `Node64P/128P` Bitmap+`POPCNT`, `Node64V`, 5 階層 `HYBRID_4_8_32_128P_256`） | [`formal/art/Art/WideNodes.lean`](formal/art/Art/WideNodes.lean) | [`impl/art/WideArenaArtMap.java`](src/main/java/io/github/maps/impl/art/WideArenaArtMap.java) |
 | `TwoLevelArenaArtMap<V>` *（特化）* | 順序付き | 単一トライ `Map<String, Map<String, V>>`（`k1+0x01+k2`、ゼロコピー `SubMapView` を C2 スカラ置換で `0 B/op` 化） | [`formal/art/`](formal/art/) | [`impl/art/TwoLevelArenaArtMap.java`](src/main/java/io/github/maps/impl/art/TwoLevelArenaArtMap.java) |
 | `CsrTwoLevelMap<V>` *（特化）* | 順序付き | 不変 CSR `Map<String, Map<String, V>>`（`first[]`, `offsets[]`, `second[]`, `values[]` — 計 5 オブジェクト、2 回の二分探索） | — | [`impl/csr/CsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/CsrTwoLevelMap.java) |
 | `HopeCsrTwoLevelMap<V>` *（特化）* | 順序付き | キー吸収バイトパック / HOPE（`RAW`, `SINGLE_CHAR`, `ALM`）CSR + 64bit `LONG_BE` SWAR 二分探索 | [`formal/hope/`](formal/hope/) | [`impl/csr/HopeCsrTwoLevelMap.java`](src/main/java/io/github/maps/impl/csr/HopeCsrTwoLevelMap.java) |
@@ -115,6 +117,7 @@
 │   ├── long-text-benchmark.md      # UUID, SFDC_ID18, URL キーでのプレフィックス圧縮・HOPE・1 階層 SwissCsr 検証
 │   ├── string-artwormhole-benchmark.md # 可変キー吸収 Suffix-HOPE StringArtWormholeMap（ART 変換 vs 事前サンプリング一括／動的）
 │   ├── two-level-benchmark.md      # 2 階層 Map<String, Map<String, Object>> 検証（疎・均衡・密）
+│   ├── wide-node-benchmark.md      # 純粋 Arena-ART ノード構成比較（Node8 SWAR, Node32 SIMD, Node64P/128P POPCNT, Node64V）
 │   └── workload-diversity.md       # Zipf テキスト（ZIPF_TEXT, ZIPF_URL）・Zipf(0.99) アクセス偏り・早期 vs 終端ミス検証
 ├── formal/
 │   ├── art/                        # Adaptive Radix Tree の Lean 4 形式モデル（Node4/16/48/256, 楽観的 prefix8, 縮約）
@@ -133,11 +136,11 @@
 │   ├── wormhole/                   # Wormhole の Lean 4 形式モデル（Bitmap256, Prefix16, 段階的分割/統合）
 │   └── openaddr/                   # Elastic, Funnel, SwissTable, Bucketed Cuckoo の Lean 4 形式モデル
 ├── src/main/java/io/github/maps/
-│   ├── bench/                      # JMH ベンチマーク群（Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, CodecCsr, StringArtWormhole, BurstArt, WorkloadDiversity, TwoLevel, ConcurrentOrdered, DiskBPlusTree, DiskUrlHope）
+│   ├── bench/                      # JMH ベンチマーク群（Access, Iteration, Construction, Mutation, LargeScale, LongText, VectorSwiss, HOPE, FreezeAndSwissCsr, CodecCsr, StringArtWormhole, BurstArt, WideArenaArt, WorkloadDiversity, TwoLevel, ConcurrentOrdered, DiskBPlusTree, DiskUrlHope）
 │   ├── dataset/                    # 決定論的データセット生成器（INT, STR, UUID, SFDC_ID18, URL, ZIPF_TEXT, ZIPF_URL; 均等/Zipf/早期ミス/終端ミス）
 │   ├── disk/                       # 共通オンディスクストレージ層（DiskMap, Codec/Codecs, HopeStringCodec, FileChannel/MmapPageStore, BufferPool, SlottedPage, SlabPage）
 │   ├── impl/
-│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper
+│   │   ├── art/                    # ArtMap, ArtNode, ArenaArtMap, StringArenaArtMap, BurstArtMap, WideArenaArtMap, TwoLevelArenaArtMap, ConcurrentArtOlcMap, OlcArtNode, ArenaConcurrentArtOlcMap, VectorNode16Helper, VectorWideNodeHelper
 │   │   ├── bptree/                 # BPlusTreeEngine, BPlusTreeDiskMap, BPlusTreeConfig
 │   │   ├── csr/                    # SwissCsrStringMap（22 モード 1 階層）, CsrTwoLevelMap, HopeCsrTwoLevelMap, SwissCsrTwoLevelMap, RadixCsrTwoLevelMap
 │   │   ├── fsst/                   # FsstEncoder（FSST & OptFSST）, Fsst12Encoder（FSST12 & OptFSST12）
@@ -164,7 +167,7 @@
 mvn clean package
 ```
 
-全 233 件の JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8 スレッド並行ストレステストを実行し、シェード済み uber-jar `target/benchmarks.jar` を生成します。
+全 248 件の JUnit 5 コントラクト・ファズ・コーデック・ワークロード多様性・永続化・8 スレッド並行ストレステストを実行し、シェード済み uber-jar `target/benchmarks.jar` を生成します。
 
 ### 2. Lean 4 形式モデルの検証（Lean `v4.36.0`）
 
@@ -228,6 +231,10 @@ java --add-modules jdk.incubator.vector -jar target/benchmarks.jar StringArtWorm
 # 適応型 Burst-ART（BurstArtMap: Arena ART + TAG_NODEWH バーストリーフ）JOL & JMH ベンチマーク
 java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.BurstArtBenchmark 65536
 java --add-modules jdk.incubator.vector -jar target/benchmarks.jar BurstArtBenchmark -prof gc
+
+# 純粋 Arena-ART ノード構成比較（Node8 SWAR, Node32 SIMD, Node64P/128P POPCNT, Node64V）
+java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.WideArenaArtBenchmark 65536
+java --add-modules jdk.incubator.vector -jar target/benchmarks.jar WideArenaArtBenchmark -prof gc
 
 # ワークロード多様性ベンチマーク（ZIPF_TEXT / ZIPF_URL の JOL + 均等 vs Zipf ヒット & 早期 vs 終端ミス）
 java --add-modules jdk.incubator.vector --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -cp target/benchmarks.jar io.github.maps.bench.WorkloadDiversityBenchmark
