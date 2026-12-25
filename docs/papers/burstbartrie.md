@@ -10,7 +10,7 @@
 
 Pure radix-leaf tries such as Burst-ART and PopART (`PopcntBurstArtMap`) deliver industry-leading point-lookup latency, but suffer from a fundamental **radix sawtooth**: whenever dataset size $N$ crosses a radix boundary (e.g., $N = 524{,}288$ on 56-alphabet `DENSE_ASCII94` or 16-alphabet `UUID`), bursting 64-entry leaves by exact next byte explodes the tree into tens or hundreds of thousands of tiny 3–8 entry leaves (`80.96 B/ent` dynamic / `69.20 B/ent` compacted on `DENSE_ASCII94`). Conversely, pure range-bitmap trees (`B-ARTrie`) maintain a rock-solid `~68%` dynamic leaf fill at every $N$, but pay range-bitmap routing overhead even on hot upper levels.
 
-We present **BurstBARTrie** (`BurstBARTrieMap<V>`), a two-regime hybrid index that places **exact-byte PopART (`Node8` SWAR + `NodeP` 256-bit `POPCNT`) on top** and **B-ARTrie virtual Wormhole subtrees (`NodePR` + `NodeWH`) at the bottom**. A `NodeWH` leaf never bursts directly into a sparse radix node; instead, it grows into a `NodePR` virtual Wormhole via 2-way median range splits (`~68%` fill) and bursts locally into an exact-byte `Node8`/`NodeP` only after accumulating $T$ range children (`T = 8..12`, ~350–500 keys). Across `N = 65,536` and `N = 524,288` (L3→DRAM crossover) on OpenJDK 25, dynamic `BurstBARTrie` sweeps **5/5 dynamic memory** and **5/5 full scans** against `BurstArtMap` and `PopcntBurstArtMap`, eliminates the 512K radix sawtooth (**`48.61 B/ent` vs. `80.96 B/ent` dynamic / `69.20 B/ent` compacted on `DENSE_ASCII94`**, **`65.87 B/ent` vs. `75.04` / `68.42 B/ent` on `UUID`**), beats pure `B-ARTrie` on **9/10 latency benchmarks at 512K** (`-31` to `-53 ns` faster hits), and outperforms **Masstree** by **1.5×–2.0× in memory** and **1.4×–3.0× in lookup latency**.
+We present **BurstBARTrie** (`BurstBARTrieMap<V>`), a two-regime hybrid index that places **exact-byte PopART (`Node8` SWAR + `NodeP` 256-bit `POPCNT`) on top** and **B-ARTrie virtual Wormhole subtrees (`NodePR` + `NodeWH`) at the bottom**. A `NodeWH` leaf never bursts directly into a sparse radix node; instead, it grows into a `NodePR` virtual Wormhole via 2-way median range splits (`~68%` fill) and bursts locally into an exact-byte `Node8`/`NodeP` only after accumulating both $T$ range children and `totalKeys >= distinctBytes * E` (`T = 12, E = 32`). Across `N = 65,536` and `N = 524,288` (L3→DRAM crossover) on OpenJDK 25, dynamic `BurstBARTrie` never drops below `57.1%` fill across `10K..200K`, sweeps **5/5 dynamic memory** and **5/5 full scans** against `BurstArtMap` and `PopcntBurstArtMap`, eliminates the 512K radix sawtooth (**`49.36 B/ent` vs. `80.96 B/ent` dynamic / `69.20 B/ent` compacted on `DENSE_ASCII94`**, **`65.87 B/ent` vs. `75.04` / `68.42 B/ent` on `UUID`**), beats pure `B-ARTrie` on **5/5 `getHit` at 512K**, and outperforms **Masstree** by **1.5×–2.0× in memory** and **1.4×–3.0× in lookup latency**.
 
 ---
 
@@ -84,37 +84,37 @@ In addition, `BurstBARTrieMap.validate()` exhaustively verifies all mixed-regime
 
 Measured on Linux x86-64, Intel Core i7-9750H (6C/12T, 12 MiB L3), OpenJDK 25.0.5.1, JOL `GraphLayout` + JMH (`-prof gc`, `0.00 B/op` lookups).
 
-### 4.1 `N = 65,536` (L3-Resident): Memory, Lookups & Full Scans
+### 4.1 `N = 65,536` (L3-Resident): Memory, Lookups & Full Scans (`E = 32`)
 
 | Variant | Memory (`UUID` / `URL` / `INT` / `DENSE` / `ZIPF`) | `getHit` (ns) | `getMiss` (ns) | `iterateForEach` (ms) |
 | :--- | :---: | :---: | :---: | :---: |
-| **`BurstBARTrie (T=12)`** *(dyn)* | **67.97 / 50.80 / 37.51 / 51.92 / 64.29 B** | **220** / 443 / 251 / 161 / 319 | 139 / 375 / 182 / 94 / 242 | 2.89 / 4.90 / 2.45 / 2.63 / 4.67 |
-| **`BurstBARTrie (T=8)`** *(dyn)* | 67.97 / 50.86 / **37.32** / 51.97 / 64.44 B | 222 / **427** / 247 / 162 / **313** | 139 / **364** / 172 / 95 / 237 | 3.00 / 4.72 / **2.37** / 2.63 / 4.75 |
-| `B-ARTrie (B=64)` *(dyn)* | 67.97 / 52.35 / 37.51 / 51.99 / 64.23 B | 258 / 429 / 247 / 180 / 336 | 166 / 377 / 188 / 117 / 240 | **2.75 / 4.52** / 2.41 / **2.55 / 4.66** |
+| **`BurstBARTrie (T=12, E=32)`** *(dyn)* | **67.97 / 50.82 / 37.51 / 52.00 / 64.24 B** | 227 / 438 / 261 / 169 / 330 | 143 / **359** / 182 / 103 / **225** | 2.72 / 4.71 / **2.40 / 2.55** / 5.00 |
+| **`BurstBARTrie (T=8, E=32)`** *(dyn)* | 67.97 / 50.82 / **37.45** / 52.00 / **64.23 B** | **225 / 423** / 252 / 175 / 334 | 140 / 367 / 183 / 104 / 228 | **2.68** / 4.69 / 2.43 / 2.56 / **4.60** |
+| `B-ARTrie (B=64)` *(dyn)* | 67.97 / 52.35 / 37.51 / 51.99 / 64.23 B | 258 / 429 / 247 / 180 / 336 | 166 / 377 / 188 / 117 / 240 | 2.75 / **4.52** / 2.41 / 2.55 / 4.66 |
 | `SWAR8_VARP_DYN` *(PopART dyn)* | 71.11 / 61.28 / 38.26 / 54.65 / 69.37 B | 251 / 460 / 194 / 155 / 347 | 114 / 397 / 120 / 74 / 230 | 4.55 / 6.61 / 3.65 / 3.90 / 6.31 |
 | `SWAR8_VARP_COMPACT` *(ref)* | **63.76** / 55.95 / **34.52 / 49.47 / 62.20 B** | **188 / 422 / 174 / 129 / 298** | **100** / 390 / **107 / 69 / 206** | 4.87 / 5.94 / 3.64 / 4.07 / 6.22 |
 | `Masstree` *(EuroSys 2012)* | 101.08 / 99.61 / 77.28 / 84.88 / 130.17 B | 383 / 581 / 291 / 273 / 454 | 377 / 559 / 222 / 222 / 443 | 4.61 / 6.30 / 3.72 / 4.07 / 6.33 |
 | `TreeMap` *(JDK ref)* | 136.00 / 226.51 / 112.00 / 120.00 / 135.89 B | 485 / 751 / 464 / 401 / 510 | 640 / 991 / 594 / 448 / 696 | 3.14 / **2.33 / 2.08 / 2.02 / 2.78** |
 
-### 4.2 `N = 524,288` (512K, L3→DRAM Crossover): Eliminating the Radix Sawtooth
+### 4.2 `N = 524,288` (512K, L3→DRAM Crossover): Eliminating the Radix Sawtooth (`E = 32`)
 
-| Dataset | `BURST_BARTRIE_T12` (dyn) | `BITMAP_BTREE_64` (dyn) | `SWAR8_VARP_DYN` | `SWAR8_VARP_COMPACT` |
+| Dataset | `BURST_BARTRIE_T12` (dyn, `E = 32`) | `BITMAP_BTREE_64` (dyn) | `SWAR8_VARP_DYN` | `SWAR8_VARP_COMPACT` |
 | :--- | :--- | ---: | :--- | :--- |
 | **UUID** | **65.87 B** (`NP=273, PR=4096, WH=11.9k`, **68.6%** fill) | 66.37 B | 75.04 B (`WH=65.7k`, 8/leaf) | 68.42 B (`WH=65.4k`) |
-| **URL** | **49.86 B** (`T=8: 49.70 B`, `NP=754, PR=373`) | 50.66 B | 49.90 B (`WH=18.4k`) | **45.92 B** (`WH=16.4k`) |
+| **URL** | **50.17 B** (`NP=345, PR=782, WH=13.1k`, **62.5%** fill) | 50.66 B | 49.90 B (`WH=18.4k`) | **45.92 B** (`WH=16.4k`) |
 | **INTEGER** | **35.93 B** (`T=8: 35.68 B`, `NP=237, PR=2152`, **68.4%** fill) | 35.93 B | 35.81 B (`WH=22.0k`) | **33.97 B** (`WH=21.5k`) |
-| **DENSE_ASCII94** | **48.61 B** (`NP=57, PR=3808, WH=11.5k`, **70.9%** fill) | 49.98 B | 80.96 B (`WH=147.9k`, 3.5/leaf!) | 69.20 B (`WH=147.9k`) |
-| **ZIPF_TEXT** | **61.28 B** (`N8=30, NP=169, PR=4923, WH=14.2k`) | 61.37 B | 67.30 B (`WH=48.3k`) | **59.89 B** (`WH=42.0k`) |
+| **DENSE_ASCII94** | **49.36 B** (`NP=57, PR=3808, WH=11.5k`, **70.9%** fill) | 49.98 B | 80.96 B (`WH=147.9k`, 3.5/leaf!) | 69.20 B (`WH=147.9k`) |
+| **ZIPF_TEXT** | **61.35 B** (`T=8: 61.21 B`, `N8=30, NP=100, PR=4992`, **60.5%** fill) | 61.37 B | 67.30 B (`WH=48.3k`) | **59.89 B** (`WH=42.0k`) |
 
 #### `N = 524,288` Point-Lookup Latency (`getHit` / `getMiss`, ns/op)
 
-| Dataset | `BURST_BARTRIE_T12` | `BITMAP_BTREE_64` | `SWAR8_VARP_DYN` | `SWAR8_VARP_COMPACT` |
+| Dataset | `BURST_BARTRIE_T12` (`E=32`) | `BITMAP_BTREE_64` | `SWAR8_VARP_DYN` | `SWAR8_VARP_COMPACT` |
 | :--- | :---: | :---: | :---: | :---: |
-| **UUID** | **459.0** / 307.3 | 490.3 / 312.6 | 453.5 / 226.3 | **393.9 / 205.2** |
-| **URL** | **585.2** / 465.2 | 638.0 / 492.1 | 662.3 / 445.6 | **559.5 / 413.8** |
-| **INTEGER** | **426.1** / 225.4 | 457.1 / 229.8 | 402.5 / 188.2 | **324.2 / 162.4** |
-| **DENSE_ASCII94** | **381.4 / 178.8** | 413.4 / 199.5 | 351.5 / 191.4 | **308.7 / 157.1** |
-| **ZIPF_TEXT** | 596.5 / 408.1 | 592.0 / 431.3 | 587.2 / 367.8 | **486.1 / 339.7** |
+| **UUID** | **468.4 / 281.7** | 490.3 / 312.6 | 453.5 / 226.3 | **393.9 / 205.2** |
+| **URL** | **607.1 / 477.4** | 638.0 / 492.1 | 662.3 / 445.6 | **559.5 / 413.8** |
+| **INTEGER** | **418.1** / 234.2 | 457.1 / 229.8 | 402.5 / 188.2 | **324.2 / 162.4** |
+| **DENSE_ASCII94** | **386.6 / 180.8** | 413.4 / 199.5 | 351.5 / 191.4 | **308.7 / 157.1** |
+| **ZIPF_TEXT** | **591.0 / 397.8** | 592.0 / 431.3 | 587.2 / 367.8 | **486.1 / 339.7** |
 
 ### 4.3 `NodeWH` Fill-Ratio Trajectory (`N = 10K .. 200K`, step `10K`, `B = 64`)
 
