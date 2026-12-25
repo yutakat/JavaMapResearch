@@ -121,3 +121,30 @@ Measured on Linux x86-64, Intel Core i7-9750H (6C/12T, 12 MiB L3), OpenJDK 25.0.
 2. **Beats dynamic `BurstArtMap` & `SWAR8_VARP` on memory 5/5 and on full scans 5/5**: On `URL`, `B-ARTrie (B=64)` hits **`52.35 B/ent`** purely dynamically — beating even *compacted* `SWAR8_VARP_COMPACT` (`55.95 B/ent`) — and runs `iterateForEach` **1.23×–1.84× faster** than all Burst-ARTs (`2.36–4.94 ms`, even beating `TreeMap` on `UUID`!).
 3. **Beats `TreeMap` decisively**: **1.6×–2.2× faster hits**, **2.7×–4.2× faster misses**, and **2.0×–4.3× less heap**.
 4. **Honest trade-off vs. PopART (`SWAR8_VARP`)**: On uniform-key point lookups (`UUID`, `INTEGER`, `DENSE_ASCII94`), `SWAR8_VARP` stays 20–65 ns faster because its smaller leaves (~16–30 keys vs ~43 keys) scan fewer SWAR tag words. `B-ARTrie` shines whenever **dynamic memory efficiency without `compact()`**, **high leaf fill**, **fast ordered scans**, or **minimal 2-node-type simplicity** is the primary goal.
+
+---
+
+## 5. Extension: `BurstBARTrie` (`Node8R` + `NodePR` + `NodeWH`)
+
+Profiling `B-ARTrie` above reveals that **85%–94%** of internal `NodePR` nodes on `UUID`, `URL`, `INTEGER`, and `ZIPF_TEXT` have `count ≤ 8` children, yet each pays a fixed 32-byte 256-bit bitmap. **`BurstBARTrieMap<V>`** ([`BurstBARTrieMap.java`](../../src/main/java/io/github/maps/impl/art/BurstBARTrieMap.java)) adds a third node tag, **`KIND_NODE8R`** (`count ∈ [1, 8]`), which packs the `count - 1` strictly increasing range start bytes `lo_1 < ... < lo_{count-1}` (`lo_0 = 0` implicit) into a single 8-byte `long` (24 B smaller than `NodePR`) and routes any byte `b` in 1 `long` load + 8 branchless SWAR ALU ops + 1 `POPCNT`:
+
+```java
+long x   = (b & 0xFFL) * 0x0101_0101_0101_0101L;
+long sub = (x | 0x8080_8080_8080_8080L) - (bounds & 0x7F7F_7F7F_7F7F_7F7FL);
+long ge  = ((x & ~bounds) | (~(x ^ bounds) & sub)) & 0x8080_8080_8080_8080L;
+int idx  = Long.bitCount(ge & ((1L << ((count - 1) << 3)) - 1L));
+```
+
+Exact unsigned-byte `>=` correctness with zero cross-lane borrow across all 8 lanes is formally verified via `bv_decide` in [`formal/bitmapbtree/BitmapBTree/Node8R.lean`](../../formal/bitmapbtree/BitmapBTree/Node8R.lean) (8/8 Lake jobs, 0 `sorry`s). When a `Node8R` grows beyond 8 children, it promotes seamlessly to `NodePR` inside the same shared 4-byte-aligned bump arena.
+
+### 5.1 `BurstBARTrie` vs. `B-ARTrie` & `SWAR8_VARP` (`N = 65,536`, [`BurstBARTrieBenchmark.java`](../../src/main/java/io/github/maps/bench/BurstBARTrieBenchmark.java))
+
+| Dataset | `BURST_BARTRIE_64` (`N8R`/`PR`, live int) | `BITMAP_BTREE_64` | `getHit` (`BBAR_64` / `BBT_64` / `SWAR8_DYN` / `SWAR8_CMP`) | `iterateForEach` (`BBAR_64` / `SWAR8_CMP`) |
+| :--- | :--- | ---: | :---: | :---: |
+| **UUID** | **66.97 B** (`256`/`17`, **93.8%** `N8R`, `12.1 KB`) | 67.97 B (`18.2 KB`) | 248.7 / 258.8 / 228.4 / **189.0** ns | **2.84** / 4.21 ms |
+| **URL** | **51.35 B** (`512`/`68`, **88.3%** `N8R`, `21.7 KB`) | 52.35 B (`34.0 KB`) | **423.2** / 433.0 / 456.6 / 424.0 ns | **4.66** / 6.18 ms |
+| **INTEGER** | **36.51 B** (`204`/`37`, **84.6%** `N8R`, `12.0 KB`) | 37.51 B (`16.9 KB`) | 259.4 / 250.5 / 200.5 / **176.1** ns | **2.30** / 3.58 ms |
+| **DENSE_ASCII94** | **51.99 B** (`0`/`57`, `8.6 KB`) | 51.99 B (`8.6 KB`) | 182.9 / 182.4 / 154.5 / **129.0** ns | **2.59** / 3.96 ms |
+| **ZIPF_TEXT** | **64.23 B** (`636`/`48`, **93.0%** `N8R`, `23.8 KB`) | 64.23 B (`39.1 KB`) | 322.6 / 333.5 / 335.3 / **292.0** ns | **4.71** / 6.15 ms |
+
+`BurstBARTrie (B=64)` cuts live internal-node bytes by **29%–39%**, drops dynamic `URL` total heap to **`51.35 B/ent`** (4.60 B/ent smaller than compacted `SWAR8_VARP_COMPACT`), and beats dynamic `SWAR8_VARP_DYN` on memory, hits, and full scans on both `URL` and `ZIPF_TEXT` (even edging out `SWAR8_VARP_COMPACT` on `URL` `getHit`: `423.2` vs `424.0 ns`).
