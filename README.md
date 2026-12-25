@@ -105,11 +105,27 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 
 ---
 
+## Technical Papers (`docs/papers/`)
+
+Self-contained paper-style design notes covering lineage, formal Lean 4 proofs, and experimental evaluations of the primary structures developed in this repository:
+
+| Paper | Topic | Predecessors Compared | Key Highlights |
+| :--- | :--- | :--- | :--- |
+| **[PopART](docs/papers/popart.md)** | `Node8` SWAR + Variable `NodeP` (`POPCNT`) | Judy Array, Classic ART | Capacity-agnostic 5-op scalar lookup, 3-op `O(1)` predecessor, zero SIMD, 6/8 tags; sweeps 5/5 Burst-ART memory benchmarks. |
+| **[Burst-ART](docs/papers/burstart.md)** | Unified Arena-ART + `TAG_NODEWH` (`RAW`) & ART-OLC | Burst-Trie, Classic ART, Wormhole (`MetaTrieHT`), `ConcurrentSkipListMap` | Drops `MetaTrieHT` for single-tree `O(1)` unsorted append + 8-way SWAR + lazy sort; ART-OLC beats `ConcurrentSkipListMap` 4.4×–10.7× at 8T. |
+| **[B-ARTrie](docs/papers/bartrie.md)** | Two-node-type `NodePR` + `NodeWH` Bitmap B-Tree | Traditional B-Tree, B-Trie, HOT | Inclusive-rank range bitmap + Width-1 rule (`prefix[0] == lo`); ~68% dynamic leaf fill, beats dynamic Burst-ART on 5/5 memory & scans. |
+| **[BurstART-C](docs/papers/burstart-c.md)** | Suffix-only compressed Burst-ART (HOPE & FSST) | Full-key HOPE, FSST / OptFSST, OnPair16 | Raw-suffix SWAR tags + lazy encode cut late misses 2.6×–2.8× (beating uncompressed ART); unlocks both HOPE and non-order-preserving FSST/OnPair16. |
+| **[RoBurstART](docs/papers/roburstart.md)** | On-disk Burst-ART (`HybridArtEngine` + `PrefixLeafPage`) | ROART, On-Disk B+-Tree | `SWAR8_VARP` Anchor ART over 4 KiB doubly-linked LCP leaves; 18×–60× smaller than disk-ROART, 4.0×–5.9× smaller than B+-Tree on URLs, beats B+-Tree on INT & STR. |
+| **[Swiss-CSR](docs/papers/swiss-csr.md)** | 1-Level & 2-Level SwissTable-Accelerated CSR | Nested `HashMap<HashMap>`, Plain CSR, Coarse-ART CSR | Flat 87.5%-load SWAR directory (`+1.4–5.8 B/ent`) gives `75–109 ns` 2-level hits, `0.039–0.479 µs` sub-map scans, and `46.10 B/ent` (`14` objs) immutable URLs. |
+
+---
+
 ## Repository Layout
 
 ```text
 .
 ├── docs/
+│   ├── papers/                     # Paper-style technical notes: popart.md, burstart.md, bartrie.md, burstart-c.md, roburstart.md, swiss-csr.md
 │   ├── benchmark.md                # Full current 13-way JOL + JMH (-prof gc) benchmark results (16..1M)
 │   ├── burstart-benchmark.md       # Adaptive Burst-ART (BurstArtMap: Arena ART + TAG_NODEWH SWAR burst leaf, JOL + JMH)
 │   ├── codec-benchmark.md          # 5-stage string codec study: FSST/12, OptFSST/12, OptHOPE, OnPair/16 (+DP) & OnPair16-HOPE (22-mode CSR JOL + JMH)
@@ -126,6 +142,7 @@ See [`docs/benchmark.md`](docs/benchmark.md) for the full multi-size tables (`N 
 │   ├── art/                        # Lean 4 model for Adaptive Radix Tree (Node4/16/48/256, optimistic prefix8, collapse)
 │   ├── artolc/                     # Lean 4 model for Concurrent ART-OLC (VersionLock, LockCoupling, LeafProtocol, ArenaReuse)
 │   ├── artwormhole/                # Lean 4 model for ArtWormhole (Anchor ART floorAnchor + LeafPartition split/merge)
+│   ├── bitmapbtree/                # Lean 4 model for B-ARTrie / BitmapBTreeMap (inclusive-rank routing, Case A/B splits, Width-1 termination, rangeScan)
 │   ├── bptree/                     # Lean 4 model for On-Disk B+-Tree (order-preserving Int32 codec, routing, split/borrow/merge/collapse, PagePool free-list conservation)
 │   ├── burstart/                   # Lean 4 model for BurstArtMap (NodeWH SWAR lookup, O(1) insert, single-step radix burst termination & fold equivalence)
 │   ├── concswiss/                  # Lean 4 model for ConcurrentSwissHashMap (GroupLock, ProbeOrder, Migration)

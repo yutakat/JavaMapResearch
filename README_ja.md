@@ -105,11 +105,27 @@
 
 ---
 
+## 技術論文・解説ドキュメント（`docs/papers/`）
+
+本リポジトリで設計・形式検証した主要データ構造の系譜・Lean 4 証明・ベンチマークをまとめた論文形式の解説ドキュメントです：
+
+| 論文 | テーマ | 比較する先行研究 | 主な成果 |
+| :--- | :--- | :--- | :--- |
+| **[PopART](docs/papers/popart.md)** | `Node8` SWAR + 可変幅 `NodeP`（`POPCNT`） | Judy Array, Classic ART | 容量非依存 5 命令スカラー検索・3 命令 `O(1)` 先行探索・SIMD 不要・6/8 タグ；Burst-ART メモリ全 5 データセット制覇。 |
+| **[Burst-ART](docs/papers/burstart.md)** | 統合 Arena-ART + `TAG_NODEWH`（`RAW`）& ART-OLC | Burst-Trie, Classic ART, Wormhole（`MetaTrieHT`）, `ConcurrentSkipListMap` | `MetaTrieHT` 廃止による単一ツリー O(1) 非整列追記 + 8-way SWAR + 遅延ソート；ART-OLC が 8T で `ConcurrentSkipListMap` を 4.4～10.7 倍凌駕。 |
+| **[B-ARTrie](docs/papers/bartrie.md)** | 2 ノード型 `NodePR` + `NodeWH` ビットマップ B-Tree | 従来 B-Tree, B-Trie, HOT | 包括ランク・レンジビットマップ + 幅 1 ルール（`prefix[0] == lo`）；動的充填率 ~68%、動的メモリ・走査で Burst-ART に全勝。 |
+| **[BurstART-C](docs/papers/burstart-c.md)** | サフィックス限定圧縮 Burst-ART（HOPE & FSST） | フルキー HOPE, FSST / OptFSST, OnPair16 | 生サフィックス SWAR タグ + 遅延符号化で終端ミス 2.6～2.8 倍高速化（非圧縮 ART を凌駕）；HOPE と非順序保存 FSST/OnPair16 双方に対応。 |
+| **[RoBurstART](docs/papers/roburstart.md)** | オンディスク Burst-ART（`HybridArtEngine` + `PrefixLeafPage`） | ROART, オンディスク B+-Tree | `SWAR8_VARP` Anchor ART + 4 KiB 双方向連結 LCP リーフ；ディスク ROART 比 18～60 倍、URL で B+-Tree 比 4.0～5.9 倍省スペース、INT/STR で B+-Tree に勝利。 |
+| **[Swiss-CSR](docs/papers/swiss-csr.md)** | 1 階層・2 階層 SwissTable 加速 CSR | 入れ子 `HashMap<HashMap>`, 素 CSR, 粗粒度 ART CSR | 厳密 87.5% SWAR 索引（`+1.4–5.8 B/ent`）で 2 階層 `75–109 ns` ヒット・`0.039–0.479 µs` 走査、不変 URL `46.10 B/ent`（14 オブジェクト）。 |
+
+---
+
 ## リポジトリ構成
 
 ```text
 .
 ├── docs/
+│   ├── papers/                     # 論文形式の技術解説: popart.md, burstart.md, bartrie.md, burstart-c.md, roburstart.md, swiss-csr.md
 │   ├── benchmark.md                # 13 種フル JOL + JMH (-prof gc) ベンチマーク結果（16..1M）
 │   ├── burstart-benchmark.md       # 適応型 Burst-ART（BurstArtMap: Arena ART + TAG_NODEWH SWAR バーストリーフ、JOL + JMH）
 │   ├── codec-benchmark.md          # 5 段階文字列コーデック検証（FSST/12, OptFSST/12, OptHOPE, OnPair/16 +DP, OnPair16-HOPE — 22 モード CSR）
@@ -126,6 +142,7 @@
 │   ├── art/                        # Adaptive Radix Tree の Lean 4 形式モデル（Node4/16/48/256, 楽観的 prefix8, 縮約）
 │   ├── artolc/                     # 並行 ART-OLC の Lean 4 形式モデル（VersionLock, LockCoupling, LeafProtocol, ArenaReuse）
 │   ├── artwormhole/                # ArtWormhole の Lean 4 形式モデル（Anchor ART floorAnchor + LeafPartition 分割/統合）
+│   ├── bitmapbtree/                # B-ARTrie / BitmapBTreeMap の Lean 4 形式モデル（包括ランク, Case A/B 分割, 幅 1 停止性, rangeScan）
 │   ├── bptree/                     # オンディスク B+-Tree の Lean 4 形式モデル（順序保存 Int32 符号化, 分割/借用/統合, PagePool 保全）
 │   ├── burstart/                   # BurstArtMap の Lean 4 形式モデル（NodeWH SWAR 検索, O(1) 挿入, 単一ステップ基数バースト停止性 & 畳み込み等価性）
 │   ├── concswiss/                  # ConcurrentSwissHashMap の Lean 4 形式モデル（GroupLock, ProbeOrder, Migration）
