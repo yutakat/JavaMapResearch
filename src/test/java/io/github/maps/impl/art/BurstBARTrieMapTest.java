@@ -21,8 +21,8 @@ class BurstBARTrieMapTest {
 
     @Test
     void testEmptyPrefixChainsAndVirtualWormholeBurst() {
-        // Small leafCap=8 and burstThreshold=6 so NodePR -> Node8/NodeP bursts trigger repeatedly
-        BurstBARTrieMap<Integer> map = new BurstBARTrieMap<>(8, 6);
+        // Small leafCap=8, burstThreshold=6, minChildFill=0 so NodePR -> Node8/NodeP bursts trigger repeatedly
+        BurstBARTrieMap<Integer> map = new BurstBARTrieMap<>(8, 6, 0);
         TreeMap<byte[], Integer> ref = new TreeMap<>(UNSIGNED_BYTES);
 
         List<byte[]> keys = new ArrayList<>();

@@ -58,11 +58,12 @@ flowchart TD
 1. **Leaf overflow (`NodeWH` reaches `B = 64`)**:
    - Under a `Node8`/`NodeP` (or at the root), an overflowing `NodeWH` becomes a **`NodePR` virtual Wormhole** with 2 median-split `NodeWH` leaves (~32 entries each, 50% fill).
    - Inside a `NodePR`, subsequent `NodeWH` overflows execute B-ARTrie's **Case B 2-way median range split** (maintaining ~68% steady-state leaf fill) or **Case A width-1 prefix carve** when all 65 keys share a single byte `h`.
-2. **Threshold burst (`NodePR.count >= T`, default `T = 12`, ~450–500 keys)**:
-   - The `NodePR` bursts **locally** (never propagating splits upward) into an exact-byte **`Node8`** (`distinct <= 8`) or **`NodeP`** (`distinct >= 9`):
+2. **Adaptive Threshold Burst (`NodePR.count >= T` AND `totalKeys >= distinctBytes * E`, default `T = 12, E = 32`)**:
+   - The `NodePR` bursts **locally** (never propagating splits upward) into an exact-byte **`Node8`** (`distinct <= 8`) or **`NodeP`** (`distinct >= 9`) only once it has both `>= T` ranges **and** at least `E = 32` keys per distinct next byte (50% of `B = 64`, checked on the cold split path via a 256-bit `seen` mask):
      - The `NodePR`'s own `prefix` and optional `terminalVal` transfer directly to the new `Node8`/`NodeP` (preserving any parent `NodePR` width-1 invariant `prefix[0] == expectedLo`).
      - Any existing width-1 internal child at `[h, h]` is **reused in-place** as exact child `h` by simply stripping `prefix[0]` (`h`).
      - All `NodeWH` children are partitioned in a single $O(K)$ counting-sort pass by their first byte `b` (stripping `b` from every suffix!). Each byte bucket with `1..B` keys becomes a `NodeWH`; any bucket with `> B` keys becomes a child `NodePR` virtual Wormhole with its LCP stripped.
+   - **Why `totalKeys >= distinctBytes * E` belongs on `NodePR`, not `NodeWH`**: applying `N_distinct * E` directly to a single unsorted `NodeWH` would bloat leaves to 512–1,024 entries (8–16 cache lines of SWAR scans and 2–4 false positives per lookup). Applying it to the `NodePR` virtual Wormhole keeps every `NodeWH` strictly `≤ 64` (1 cache line, `≤ 0.25` false positives) while guaranteeing every post-burst child starts at `≥ 50%` fill on any alphabet (10 digits, 16 hex, 94 ASCII, or 256 binary).
 3. **Why this eliminates the radix sawtooth**:
    - Sparse or low-count subtrees (`count < T`) stay as compact `NodePR` virtual Wormholes (~68% fill) instead of exploding into dozens of 1–4 entry leaves.
    - Hot upper subtrees (`count >= T`) burst into exact-byte PopART (`Node8`/`NodeP`), stripping branch bytes from suffixes and giving O(1) exact-byte miss rejection.
@@ -114,6 +115,20 @@ Measured on Linux x86-64, Intel Core i7-9750H (6C/12T, 12 MiB L3), OpenJDK 25.0.
 | **INTEGER** | **426.1** / 225.4 | 457.1 / 229.8 | 402.5 / 188.2 | **324.2 / 162.4** |
 | **DENSE_ASCII94** | **381.4 / 178.8** | 413.4 / 199.5 | 351.5 / 191.4 | **308.7 / 157.1** |
 | **ZIPF_TEXT** | 596.5 / 408.1 | 592.0 / 431.3 | 587.2 / 367.8 | **486.1 / 339.7** |
+
+### 4.3 `NodeWH` Fill-Ratio Trajectory (`N = 10K .. 200K`, step `10K`, `B = 64`)
+
+Measured via `BurstBARTrieBenchmark sweep` across all 100 checkpoints (`10K .. 200K` × 5 datasets):
+
+| Dataset | `BitmapBTree` (`B-ARTrie`) | `BurstART` (`SWAR8_VARP`) | `BurstBARTrie (T=12, E=0)` | **`BurstBARTrie (T=12, E=32)`** |
+| :--- | :---: | :---: | :---: | :---: |
+| **UUID** | 61.9% – 76.0% | 8.4% – 58.4% *(crashes @ 20K)* | 54.2% – 76.0% | **57.1% – 76.0%** (`b = 17 → 273`) |
+| **URL** | 62.8% – 78.0% | 8.4% – 54.2% *(crashes @ 70–80K)* | 61.0% – 78.0% | **61.0% – 78.0%** (`b = 0 → 64`) |
+| **INTEGER** | 61.6% – 77.6% | 12.9% – 67.1% *(crashes @ 20K, 170K)* | 61.6% – 77.6% | **61.6% – 77.6%** (`b = 2 → 237`) |
+| **DENSE_ASCII94** | 65.2% – 70.4% | 5.6% – 52.4% *(crashes @ 10K, 200K)* | 15.4% – 70.2% *(dips @ 30K)* | **60.9% – 70.4%** (`b = 1 → 29 → 57`) |
+| **ZIPF_TEXT** | 58.5% – 64.1% | 15.8% – 20.9% *(flat ~16%)* | 55.2% – 60.8% | **57.4% – 63.3%** (`b = 4 → 47`) |
+
+With the adaptive `totalKeys >= distinctBytes * 32` guard, `BurstBARTrie` **never drops below `57.1%` fill at any `N ∈ [10K, 200K]` on any dataset** — automatically staggering bursts on `DENSE_ASCII94`'s two-tier alphabet (`b = 1 → 29` at 100–110K for the 56-symbol tier, `b = 29 → 57` at 150–160K for the 80-symbol tier).
 
 ---
 

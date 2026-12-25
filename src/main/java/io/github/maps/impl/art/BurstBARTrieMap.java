@@ -32,7 +32,8 @@ import java.util.function.BiConsumer;
 public final class BurstBARTrieMap<V> {
 
     public static final int DEFAULT_LEAF_CAP = 64;
-    public static final int DEFAULT_BURST_THRESHOLD = 16;
+    public static final int DEFAULT_BURST_THRESHOLD = 12;
+    public static final int DEFAULT_MIN_CHILD_FILL = 32;
 
     private static final VarHandle INT_LE =
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
@@ -185,6 +186,7 @@ public final class BurstBARTrieMap<V> {
 
     private final int leafCap;
     private final int burstThreshold;
+    private final int minChildFill;
     private int root = REF_EMPTY;
     private int size;
     private int burstCount;
@@ -211,22 +213,30 @@ public final class BurstBARTrieMap<V> {
     private boolean found;
 
     public BurstBARTrieMap() {
-        this(DEFAULT_LEAF_CAP, DEFAULT_BURST_THRESHOLD);
+        this(DEFAULT_LEAF_CAP, DEFAULT_BURST_THRESHOLD, DEFAULT_MIN_CHILD_FILL);
     }
 
     public BurstBARTrieMap(int leafCap) {
-        this(leafCap, DEFAULT_BURST_THRESHOLD);
+        this(leafCap, DEFAULT_BURST_THRESHOLD, Math.max(1, leafCap >>> 1));
     }
 
     public BurstBARTrieMap(int leafCap, int burstThreshold) {
+        this(leafCap, burstThreshold, Math.max(1, leafCap >>> 1));
+    }
+
+    public BurstBARTrieMap(int leafCap, int burstThreshold, int minChildFill) {
         if (leafCap < 2 || leafCap > 256) {
             throw new IllegalArgumentException("leafCap must be in [2, 256]: " + leafCap);
         }
         if (burstThreshold < 2 || burstThreshold > 256) {
             throw new IllegalArgumentException("burstThreshold must be in [2, 256]: " + burstThreshold);
         }
+        if (minChildFill < 0 || minChildFill > leafCap) {
+            throw new IllegalArgumentException("minChildFill must be in [0, leafCap]: " + minChildFill);
+        }
         this.leafCap = leafCap;
         this.burstThreshold = burstThreshold;
+        this.minChildFill = minChildFill;
     }
 
     public int size() { return size; }
@@ -900,7 +910,7 @@ public final class BurstBARTrieMap<V> {
             int oldBytes = bmNodeByteSize(pLen, pCount, pHasTerm);
             deadInternalBytes += oldBytes;
             liveInternalBytes -= oldBytes;
-            if (newCount >= burstThreshold) {
+            if (newCount >= burstThreshold && shouldBurstNodePR(newChildren, newCount)) {
                 return burstNodePRToArt(newBm, pPfx, newChildren, newCount, pHasTerm, pTermId);
             }
             return allocNodePR(newBm, pPfx, newChildren, newCount, pHasTerm, pTermId);
@@ -941,10 +951,59 @@ public final class BurstBARTrieMap<V> {
         // Burst virtual Wormhole -> exact-byte PopART (Node8 / NodeP) when reaching burstThreshold!
         // Note: if pPfx.length > 0, check if this NodePR could be a width-1 child of a parent NodePR:
         // Wait: bursting into Node8/NodeP keeps the EXACT same pPfx (so pPfx[0] == expectedLo STILL holds!).
-        if (newCount >= burstThreshold) {
+        if (newCount >= burstThreshold && shouldBurstNodePR(newChildren, newCount)) {
             return burstNodePRToArt(newBm, pPfx, newChildren, newCount, pHasTerm, pTermId);
         }
         return allocNodePR(newBm, pPfx, newChildren, newCount, pHasTerm, pTermId);
+    }
+
+    /**
+     * Adaptive {@code N_distinct * E} burst guard: only bursts a virtual Wormhole {@code NodePR}
+     * into an exact-byte {@code Node8}/{@code NodeP} when {@code totalKeys >= distinctBytes * minChildFill},
+     * guaranteeing every post-burst child starts near target fill even on 64–256-symbol alphabets.
+     */
+    private boolean shouldBurstNodePR(int[] prChildren, int prCount) {
+        if (minChildFill <= 0) return true;
+        long s0 = 0L, s1 = 0L, s2 = 0L, s3 = 0L;
+        int totalKeys = 0;
+        for (int i = 0; i < prCount; i++) {
+            int ch = prChildren[i];
+            if (ch == REF_EMPTY) continue;
+            int tag = ch >>> TAG_SHIFT;
+            int id = ch & ID_MASK;
+            if (tag == KIND_NODEWH) {
+                NodeWH wh = whNodes[id];
+                int cnt = wh.count;
+                totalKeys += cnt;
+                int offBase = NodeWH.tagsBytes(wh.cap);
+                int aBase = offBase + (wh.cap << 2);
+                byte[] buf = wh.buf;
+                for (int j = 0; j < cnt; j++) {
+                    int ol = (int) INT_LE.get(buf, offBase + (j << 2));
+                    int b = buf[aBase + (ol >>> WH_LEN_BITS)] & 0xFF;
+                    switch (b >>> 6) {
+                        case 0 -> s0 |= (1L << b);
+                        case 1 -> s1 |= (1L << b);
+                        case 2 -> s2 |= (1L << b);
+                        default -> s3 |= (1L << b);
+                    }
+                }
+            } else {
+                byte[] cSlab = nodeChunks[id >>> CHUNK_SHIFT];
+                int cBase = (id & CHUNK_WORD_MASK) << 2;
+                int cPOffRel = (tag == KIND_NODE8) ? N8_PREFIX_OFF : BM_PREFIX_OFF;
+                int b = cSlab[cBase + cPOffRel] & 0xFF;
+                switch (b >>> 6) {
+                    case 0 -> s0 |= (1L << b);
+                    case 1 -> s1 |= (1L << b);
+                    case 2 -> s2 |= (1L << b);
+                    default -> s3 |= (1L << b);
+                }
+                totalKeys += leafCap;
+            }
+        }
+        int distinct = Long.bitCount(s0) + Long.bitCount(s1) + Long.bitCount(s2) + Long.bitCount(s3);
+        return totalKeys >= distinct * minChildFill;
     }
 
     /**

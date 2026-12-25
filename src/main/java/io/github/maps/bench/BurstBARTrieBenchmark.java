@@ -244,6 +244,10 @@ public class BurstBARTrieBenchmark {
     }
 
     public static void main(String[] args) {
+        if (args.length > 0 && "sweep".equals(args[0])) {
+            runFillSweep();
+            return;
+        }
         int n = args.length > 0 ? Integer.parseInt(args[0]) : 65536;
         System.out.printf("=== True BurstBARTrie (Node8/NodeP + Virtual Wormhole NodePR/NodeWH) JOL Report (N = %,d) ===%n", n);
         for (BenchDataset ds : BenchDataset.values()) {
@@ -280,6 +284,38 @@ public class BurstBARTrieBenchmark {
             GraphLayout glCmp = GraphLayout.parseInstance(swCmp);
             System.out.printf("  %-20s : %6.2f B/ent | %6d objs | WH=%d%n",
                     "SWAR8_VARP_COMPACT", (double) glCmp.totalSize() / n, glCmp.totalCount(), swCmp.nodeStats()[0]);
+        }
+    }
+
+    private static void runFillSweep() {
+        int maxN = 200_000;
+        int step = 10_000;
+        System.out.println("=== NodeWH Fill Ratio Sweep (N = 10K .. 200K, step 10K, B = 64) ===");
+        for (BenchDataset ds : BenchDataset.values()) {
+            LoadedData ld = LoadedData.load(ds, maxN);
+            BitmapBTreeMap<Integer> bbt = new BitmapBTreeMap<>(64);
+            PopcntBurstArtMap<Integer> burst = new PopcntBurstArtMap<>(TierMode.SWAR8_VARP, 64, false);
+            BurstBARTrieMap<Integer> bbar = new BurstBARTrieMap<>(64, 12);
+
+            System.out.printf("%n--- Dataset = %s ---%n", ds);
+            System.out.printf("  %7s | %18s | %18s | %22s%n",
+                    "N", "BitmapBTree (WH)", "BurstART (WH)", "BurstBARTrie T12 (WH)");
+            for (int n = step; n <= maxN; n += step) {
+                for (int i = n - step; i < n; i++) {
+                    bbt.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                    burst.put(ld.keys()[i], ld.vals()[i]);
+                    bbar.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                }
+                BitmapBTreeMap.Stats sbb = bbt.validate();
+                int bWh = burst.nodeStats()[0];
+                double bFill = bWh > 0 ? 100.0 * n / (bWh * 64.0) : 0.0;
+                BurstBARTrieMap.Stats sbar = bbar.validate();
+                System.out.printf("  %6dK | %5.1f%% (%5d WH) | %5.1f%% (%5d WH) | %5.1f%% (%5d WH, b=%d)%n",
+                        n / 1000,
+                        100.0 * sbb.avgLeafFill() / 64.0, sbb.nodeWHCount(),
+                        bFill, bWh,
+                        100.0 * sbar.avgLeafFill() / 64.0, sbar.nodeWHCount(), sbar.burstCount());
+            }
         }
     }
 }
