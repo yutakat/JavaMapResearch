@@ -3,7 +3,6 @@ package io.github.maps.bench;
 import io.github.maps.dataset.Dataset;
 import io.github.maps.dataset.KeyType;
 import io.github.maps.impl.art.BitmapBTreeMap;
-import io.github.maps.impl.art.BurstArtMap;
 import io.github.maps.impl.art.BurstArtMap.SuffixMode;
 import io.github.maps.impl.art.BurstBARTrieMap;
 import io.github.maps.impl.art.PopcntBurstArtMap;
@@ -33,9 +32,9 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Pure in-memory head-to-head JOL + JMH ({@code -prof gc}) benchmark of {@link BurstBARTrieMap}
- * ({@code Node8R} + {@code NodePR} + {@code NodeWH}, {@code B=64} &amp; {@code B=32}) vs.
- * {@link BitmapBTreeMap} (B-ARTrie), {@link PopcntBurstArtMap} ({@code SWAR8_VARP} dynamic &amp; compact),
- * and {@link BurstArtMap}.
+ * (PopART {@code Node8}/{@code NodeP} on top + Virtual Wormhole {@code NodePR}/{@code NodeWH} at bottom,
+ * bursting at {@code T = 8, 12, 16}) vs. {@link BitmapBTreeMap} (B-ARTrie) and {@link PopcntBurstArtMap}
+ * ({@code SWAR8_VARP} dynamic &amp; compacted).
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -45,12 +44,12 @@ import java.util.concurrent.TimeUnit;
 public class BurstBARTrieBenchmark {
 
     public enum Subject {
-        BURST_BARTRIE_64,
-        BURST_BARTRIE_32,
+        BURST_BARTRIE_T8,
+        BURST_BARTRIE_T12,
+        BURST_BARTRIE_T16,
         BITMAP_BTREE_64,
         SWAR8_VARP_DYN,
-        SWAR8_VARP_COMPACT,
-        BURST_64_DYN
+        SWAR8_VARP_COMPACT
     }
 
     public enum BenchDataset {
@@ -64,7 +63,6 @@ public class BurstBARTrieBenchmark {
     private record LoadedData(
             String[] keys, byte[][] byteKeys, Integer[] vals,
             String[] hits, String[] misses,
-            byte[][] rangeStartBytes,
             int probeMask
     ) {
         static LoadedData load(BenchDataset dsType, int n) {
@@ -75,7 +73,7 @@ public class BurstBARTrieBenchmark {
             Integer[] vs = toInts(ds.values);
             String[] hs = toStrings(ds.hitProbeKeys);
             String[] ms = toStrings(ds.lateMissProbeKeys);
-            return buildRanges(ks, vs, hs, ms, ds.probeMask);
+            return new LoadedData(ks, toBytes(ks), vs, hs, ms, ds.probeMask);
         }
 
         static LoadedData generateIntStrings(int n) {
@@ -101,7 +99,7 @@ public class BurstBARTrieBenchmark {
                 while (seen.contains(m)) m = (m + 1) & Integer.MAX_VALUE;
                 ms[i] = String.format("%010d", m);
             }
-            return buildRanges(ks, vs, hs, ms, probeLen - 1);
+            return new LoadedData(ks, toBytes(ks), vs, hs, ms, probeLen - 1);
         }
 
         static LoadedData generateDenseAscii94(int n) {
@@ -134,20 +132,7 @@ public class BurstBARTrieBenchmark {
                 while (seen.contains(cand)) { mut = (mut == '~') ? '!' : (char) (mut + 1); cand = base.substring(0, base.length() - 1) + mut; }
                 ms[i] = cand;
             }
-            return buildRanges(ks, vs, hs, ms, probeLen - 1);
-        }
-
-        private static LoadedData buildRanges(String[] ks, Integer[] vs, String[] hs, String[] ms, int mask) {
-            String[] sorted = ks.clone();
-            Arrays.sort(sorted);
-            int rCount = 1024;
-            byte[][] rStartBytes = new byte[rCount][];
-            Random rng = new Random(0x5CA464L);
-            for (int i = 0; i < rCount; i++) {
-                int sIdx = rng.nextInt(Math.max(1, sorted.length - 65));
-                rStartBytes[i] = sorted[sIdx].getBytes(StandardCharsets.UTF_8);
-            }
-            return new LoadedData(ks, toBytes(ks), vs, hs, ms, rStartBytes, mask);
+            return new LoadedData(ks, toBytes(ks), vs, hs, ms, probeLen - 1);
         }
 
         private static String[] toStrings(Object[] src) {
@@ -171,7 +156,7 @@ public class BurstBARTrieBenchmark {
 
     @State(Scope.Benchmark)
     public static class BenchState {
-        @Param({"BURST_BARTRIE_64", "BURST_BARTRIE_32", "BITMAP_BTREE_64", "SWAR8_VARP_DYN", "SWAR8_VARP_COMPACT", "BURST_64_DYN"})
+        @Param({"BURST_BARTRIE_T8", "BURST_BARTRIE_T12", "BURST_BARTRIE_T16", "BITMAP_BTREE_64", "SWAR8_VARP_DYN", "SWAR8_VARP_COMPACT"})
         public Subject subject;
 
         @Param({"UUID", "URL", "INTEGER", "DENSE_ASCII94", "ZIPF_TEXT"})
@@ -183,29 +168,30 @@ public class BurstBARTrieBenchmark {
         BurstBARTrieMap<Integer> bbar;
         BitmapBTreeMap<Integer> bbt;
         PopcntBurstArtMap<Integer> swar;
-        BurstArtMap<Integer> burst;
 
         String[] hits;
         String[] misses;
-        byte[][] rangeStartBytes;
         int probeMask;
-        int c0, c1, c2;
+        int c0, c1;
 
         @Setup(Level.Trial)
         public void setup() {
             LoadedData ld = LoadedData.load(dataset, size);
             this.hits = ld.hits();
             this.misses = ld.misses();
-            this.rangeStartBytes = ld.rangeStartBytes();
             this.probeMask = ld.probeMask();
 
             switch (subject) {
-                case BURST_BARTRIE_64 -> {
-                    bbar = new BurstBARTrieMap<>(64);
+                case BURST_BARTRIE_T8 -> {
+                    bbar = new BurstBARTrieMap<>(64, 8);
                     for (int i = 0; i < ld.keys().length; i++) bbar.putBytes(ld.byteKeys()[i], ld.vals()[i]);
                 }
-                case BURST_BARTRIE_32 -> {
-                    bbar = new BurstBARTrieMap<>(32);
+                case BURST_BARTRIE_T12 -> {
+                    bbar = new BurstBARTrieMap<>(64, 12);
+                    for (int i = 0; i < ld.keys().length; i++) bbar.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                }
+                case BURST_BARTRIE_T16 -> {
+                    bbar = new BurstBARTrieMap<>(64, 16);
                     for (int i = 0; i < ld.keys().length; i++) bbar.putBytes(ld.byteKeys()[i], ld.vals()[i]);
                 }
                 case BITMAP_BTREE_64 -> {
@@ -220,10 +206,6 @@ public class BurstBARTrieBenchmark {
                     StringArenaArtMap<Integer> art = StringArenaArtMap.fromObjectArrays(ld.keys(), ld.vals());
                     swar = PopcntBurstArtMap.fromStringArenaArt(art, TierMode.SWAR8_VARP, 64, SuffixMode.RAW);
                 }
-                case BURST_64_DYN -> {
-                    burst = new BurstArtMap<>(64);
-                    for (int i = 0; i < ld.keys().length; i++) burst.put(ld.keys()[i], ld.vals()[i]);
-                }
             }
         }
     }
@@ -232,10 +214,9 @@ public class BurstBARTrieBenchmark {
     public Integer getHit(BenchState s) {
         String k = s.hits[s.c0++ & s.probeMask];
         return switch (s.subject) {
-            case BURST_BARTRIE_64, BURST_BARTRIE_32 -> s.bbar.get(k);
+            case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
-            case BURST_64_DYN -> s.burst.get(k);
         };
     }
 
@@ -243,10 +224,9 @@ public class BurstBARTrieBenchmark {
     public Integer getMiss(BenchState s) {
         String k = s.misses[s.c1++ & s.probeMask];
         return switch (s.subject) {
-            case BURST_BARTRIE_64, BURST_BARTRIE_32 -> s.bbar.get(k);
+            case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
-            case BURST_64_DYN -> s.burst.get(k);
         };
     }
 
@@ -255,10 +235,9 @@ public class BurstBARTrieBenchmark {
     public long iterateForEach(BenchState s, Blackhole bh) {
         long[] sum = new long[1];
         switch (s.subject) {
-            case BURST_BARTRIE_64, BURST_BARTRIE_32 -> s.bbar.rangeScan(null, (k, v) -> sum[0] += k.length + v);
+            case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.rangeScan(null, (k, v) -> sum[0] += k.length + v);
             case BITMAP_BTREE_64 -> s.bbt.rangeScan(null, (k, v) -> sum[0] += k.length + v);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.forEach((k, v) -> sum[0] += k.length() + v);
-            case BURST_64_DYN -> s.burst.forEach((k, v) -> sum[0] += k.length() + v);
         }
         bh.consume(sum[0]);
         return sum[0];
@@ -266,36 +245,29 @@ public class BurstBARTrieBenchmark {
 
     public static void main(String[] args) {
         int n = args.length > 0 ? Integer.parseInt(args[0]) : 65536;
-        System.out.printf("=== BurstBARTrieMap (Node8R+NodePR+NodeWH) vs B-ARTrie / PopART / Burst-ART JOL Report (N = %,d) ===%n", n);
+        System.out.printf("=== True BurstBARTrie (Node8/NodeP + Virtual Wormhole NodePR/NodeWH) JOL Report (N = %,d) ===%n", n);
         for (BenchDataset ds : BenchDataset.values()) {
             LoadedData ld = LoadedData.load(ds, n);
             System.out.printf("%n--- Dataset = %s ---%n", ds);
 
-            BurstBARTrieMap<Integer> bbar64 = new BurstBARTrieMap<>(64);
-            for (int i = 0; i < n; i++) bbar64.putBytes(ld.byteKeys()[i], ld.vals()[i]);
-            BurstBARTrieMap.Stats st64 = bbar64.validate();
-            GraphLayout gl64 = GraphLayout.parseInstance(bbar64);
-            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | N8R=%d PR=%d WH=%d fill=%.1f%% | liveInt=%dB%n",
-                    "BURST_BARTRIE_64", (double) gl64.totalSize() / n, gl64.totalCount(),
-                    st64.node8RCount(), st64.nodePRCount(), st64.nodeWHCount(),
-                    100.0 * st64.avgLeafFill() / 64.0, st64.liveInternalBytes());
-
-            BurstBARTrieMap<Integer> bbar32 = new BurstBARTrieMap<>(32);
-            for (int i = 0; i < n; i++) bbar32.putBytes(ld.byteKeys()[i], ld.vals()[i]);
-            BurstBARTrieMap.Stats st32 = bbar32.validate();
-            GraphLayout gl32 = GraphLayout.parseInstance(bbar32);
-            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | N8R=%d PR=%d WH=%d fill=%.1f%% | liveInt=%dB%n",
-                    "BURST_BARTRIE_32", (double) gl32.totalSize() / n, gl32.totalCount(),
-                    st32.node8RCount(), st32.nodePRCount(), st32.nodeWHCount(),
-                    100.0 * st32.avgLeafFill() / 32.0, st32.liveInternalBytes());
+            for (int t : new int[]{8, 12, 16, 24}) {
+                BurstBARTrieMap<Integer> bbar = new BurstBARTrieMap<>(64, t);
+                for (int i = 0; i < n; i++) bbar.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                BurstBARTrieMap.Stats st = bbar.validate();
+                GraphLayout gl = GraphLayout.parseInstance(bbar);
+                System.out.printf("  %-20s : %6.2f B/ent | %6d objs | N8=%d NP=%d PR=%d WH=%d bursts=%d fill=%.1f%%%n",
+                        "BURST_BARTRIE_T" + t, (double) gl.totalSize() / n, gl.totalCount(),
+                        st.node8Count(), st.nodePCount(), st.nodePRCount(), st.nodeWHCount(),
+                        st.burstCount(), 100.0 * st.avgLeafFill() / 64.0);
+            }
 
             BitmapBTreeMap<Integer> bbt64 = new BitmapBTreeMap<>(64);
             for (int i = 0; i < n; i++) bbt64.putBytes(ld.byteKeys()[i], ld.vals()[i]);
             BitmapBTreeMap.Stats sbb = bbt64.validate();
             GraphLayout glBbt = GraphLayout.parseInstance(bbt64);
-            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | PR=%d WH=%d fill=%.1f%% | liveInt=%dB%n",
+            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | PR=%d WH=%d fill=%.1f%%%n",
                     "BITMAP_BTREE_64", (double) glBbt.totalSize() / n, glBbt.totalCount(),
-                    sbb.nodePRCount(), sbb.nodeWHCount(), 100.0 * sbb.avgLeafFill() / 64.0, sbb.liveNodePRBytes());
+                    sbb.nodePRCount(), sbb.nodeWHCount(), 100.0 * sbb.avgLeafFill() / 64.0);
 
             PopcntBurstArtMap<Integer> swDyn = new PopcntBurstArtMap<>(TierMode.SWAR8_VARP, 64, false);
             for (int i = 0; i < n; i++) swDyn.put(ld.keys()[i], ld.vals()[i]);

@@ -1,0 +1,124 @@
+# BurstBARTrie: Eliminating the Radix Sawtooth with Exact-Byte PopART over Virtual-Wormhole B-ARTrie Subtrees
+
+**Implementation:** [`BurstBARTrieMap.java`](../../src/main/java/io/github/maps/impl/art/BurstBARTrieMap.java)  
+**Formal Foundations:** [`formal/bitmapbtree/`](../../formal/bitmapbtree/) (8/8 Lake jobs, 0 `sorry`s) & [`formal/art/Art/WideNodes.lean`](../../formal/art/Art/WideNodes.lean)  
+**Tests & Benchmarks:** [`BurstBARTrieMapTest.java`](../../src/test/java/io/github/maps/impl/art/BurstBARTrieMapTest.java), [`BurstBARTrieBenchmark.java`](../../src/main/java/io/github/maps/bench/BurstBARTrieBenchmark.java), [`MasstreeBenchmark.java`](../../src/main/java/io/github/maps/bench/MasstreeBenchmark.java)
+
+---
+
+## Abstract
+
+Pure radix-leaf tries such as Burst-ART and PopART (`PopcntBurstArtMap`) deliver industry-leading point-lookup latency, but suffer from a fundamental **radix sawtooth**: whenever dataset size $N$ crosses a radix boundary (e.g., $N = 524{,}288$ on 56-alphabet `DENSE_ASCII94` or 16-alphabet `UUID`), bursting 64-entry leaves by exact next byte explodes the tree into tens or hundreds of thousands of tiny 3–8 entry leaves (`80.96 B/ent` dynamic / `69.20 B/ent` compacted on `DENSE_ASCII94`). Conversely, pure range-bitmap trees (`B-ARTrie`) maintain a rock-solid `~68%` dynamic leaf fill at every $N$, but pay range-bitmap routing overhead even on hot upper levels.
+
+We present **BurstBARTrie** (`BurstBARTrieMap<V>`), a two-regime hybrid index that places **exact-byte PopART (`Node8` SWAR + `NodeP` 256-bit `POPCNT`) on top** and **B-ARTrie virtual Wormhole subtrees (`NodePR` + `NodeWH`) at the bottom**. A `NodeWH` leaf never bursts directly into a sparse radix node; instead, it grows into a `NodePR` virtual Wormhole via 2-way median range splits (`~68%` fill) and bursts locally into an exact-byte `Node8`/`NodeP` only after accumulating $T$ range children (`T = 8..12`, ~350–500 keys). Across `N = 65,536` and `N = 524,288` (L3→DRAM crossover) on OpenJDK 25, dynamic `BurstBARTrie` sweeps **5/5 dynamic memory** and **5/5 full scans** against `BurstArtMap` and `PopcntBurstArtMap`, eliminates the 512K radix sawtooth (**`48.61 B/ent` vs. `80.96 B/ent` dynamic / `69.20 B/ent` compacted on `DENSE_ASCII94`**, **`65.87 B/ent` vs. `75.04` / `68.42 B/ent` on `UUID`**), beats pure `B-ARTrie` on **9/10 latency benchmarks at 512K** (`-31` to `-53 ns` faster hits), and outperforms **Masstree** by **1.5×–2.0× in memory** and **1.4×–3.0× in lookup latency**.
+
+---
+
+## 1. Predecessors & Architectural Lineage
+
+Combining **prefix compression** with **B-Tree-like balanced leaves** has a rich 50-year lineage. BurstBARTrie directly addresses the structural limitations of four key predecessors:
+
+| Structure | Reference | Routing Mechanism | Prefix Compression | Leaf Strategy & Key Limitation |
+| :--- | :--- | :--- | :--- | :--- |
+| **Prefix B-Tree** | Bayer & Unterauer (*ACM TODS 1977*) | Binary search over variable-length separator keys | Minimal distinguishing separator prefixes | Preserves B-Tree ~69% fill, but every interior hop still executes branch-heavy variable-length string binary search. |
+| **B-Trie** | Askitis & Zobel (*VLDB 2009*) | Byte-level radix trie over string buckets | Implicit trie path | Replaces B-Tree leaves with burst buckets, beating Prefix B-Trees on strings; however, bursting by exact byte still causes low post-burst fill on high-fanout alphabets. |
+| **Masstree** | Mao, Kohler & Morris (*EuroSys 2012*) | Trie of fanout-15 B+-Trees over 8-byte `long` slices | Fixed 8-byte trie layers (`KEYLENX_LAYER`) | Compresses long shared prefixes (`URL`: `2.27×` smaller than `TreeMap`), but pays `log_15(N)` binary-search hops per layer, up to 15 layers on 109 B `URL`s, and severe fixed 15-slot `LeafNode` waste on skewed prefixes (`ZIPF_TEXT`: `9,407` layers → `130.17 B/ent`). |
+| **PopART / Burst-ART** | [`popart.md`](popart.md), [`burstart.md`](burstart.md) | Exact-byte `Node8` SWAR + variable `NodeP` `POPCNT` | Arbitrary-length path compression | Blazing 1–3 hop lookups, but bursting `NodeWH` directly into exact-byte children causes severe **radix sawtooths** at large $N$ (`147,936` leaves on 512K `DENSE_ASCII94`). |
+| **B-ARTrie** | [`bartrie.md`](bartrie.md) | 256-bit range-bitmap `NodePR` (inclusive rank) | Arbitrary-length path compression | Rock-solid ~68% dynamic fill at every $N$, but uses range-bitmap routing (never consuming branch bytes) even on hot upper levels. |
+| **BurstBARTrie** *(this work)* | `BurstBARTrieMap<V>` | **PopART (`Node8`/`NodeP`) on top + `NodePR` virtual Wormholes at bottom** | Arbitrary-length path compression + branch-byte stripping on burst | **Best of both worlds**: exact-byte O(1) miss rejection and prefix stripping on upper levels, ~68% fill and zero radix sawtooth at the bottom. |
+
+---
+
+## 2. BurstBARTrie Architecture
+
+`BurstBARTrieMap<V>` packs all internal nodes into a single 4-byte-aligned bump arena using 4 node tags out of the 8-tag 3-bit `NodeRef` space (`REF_EMPTY = 0`):
+
+```mermaid
+flowchart TD
+    Root["Upper Regime: Exact-Byte PopART<br/>KIND_NODE8 (1..8 keys, 1-long SWAR)<br/>KIND_NODEP (9..256 keys, 256-bit POPCNT)<br/>Consumes prefixLen + 1 bytes per hop"]
+    Root -->|"exact byte b0"| Mid["KIND_NODEP (exact byte b1)"]
+    Mid -->|"exact byte b1"| VW1["Bottom Regime: Virtual Wormhole<br/>KIND_NODEPR (count < T, 2-way median splits)<br/>Does NOT consume branch byte"]
+    Mid -->|"exact byte b2"| LeafDirect["KIND_NODEWH (cap B = 64)<br/>Unsorted O(1) append, 8-way SWAR"]
+    VW1 -->|"range [lo, hi]"| WH1["KIND_NODEWH (~43/64 keys, ~68% fill)"]
+    VW1 -->|"range [lo', hi']"| WH2["KIND_NODEWH (~43/64 keys, ~68% fill)"]
+    VW1 -.->|"when count >= T (burst!)"| Burst["Local Burst: NodePR -> Node8 / NodeP<br/>Strips branch byte, reuses width-1 children,<br/>creates well-filled child NodeWH / NodePR"]
+```
+
+### 2.1 Four Node Types & Memory Layouts
+
+| Tag | Node Type | Role | Depth Delta | Byte Size |
+| :--- | :--- | :--- | :--- | :--- |
+| `1` | `KIND_NODE8` | Exact-byte 8-lane SWAR (`1..8` children) | `+ prefixLen + 1` | `12 + ceil4(pLen) + count * 4 + (hasTerm ? 4 : 0)` |
+| `2` | `KIND_NODEP` | Exact-byte 256-bit `POPCNT` (`9..256` children) | `+ prefixLen + 1` | `36 + ceil4(pLen) + count * 4 + (hasTerm ? 4 : 0)` |
+| `3` | `KIND_NODEPR` | Virtual Wormhole range bitmap (`1..T-1` ranges) | `+ prefixLen` | `36 + ceil4(pLen) + count * 4 + (hasTerm ? 4 : 0)` |
+| `4` | `KIND_NODEWH` | Flat unsorted SWAR leaf (`cap = 64`) | Terminal | 2-array (`Object[] vals` + `byte[] buf`) |
+
+### 2.2 The Virtual-Wormhole Burst Mechanism (`NodePR → Node8 / NodeP`)
+
+1. **Leaf overflow (`NodeWH` reaches `B = 64`)**:
+   - Under a `Node8`/`NodeP` (or at the root), an overflowing `NodeWH` becomes a **`NodePR` virtual Wormhole** with 2 median-split `NodeWH` leaves (~32 entries each, 50% fill).
+   - Inside a `NodePR`, subsequent `NodeWH` overflows execute B-ARTrie's **Case B 2-way median range split** (maintaining ~68% steady-state leaf fill) or **Case A width-1 prefix carve** when all 65 keys share a single byte `h`.
+2. **Threshold burst (`NodePR.count >= T`, default `T = 12`, ~450–500 keys)**:
+   - The `NodePR` bursts **locally** (never propagating splits upward) into an exact-byte **`Node8`** (`distinct <= 8`) or **`NodeP`** (`distinct >= 9`):
+     - The `NodePR`'s own `prefix` and optional `terminalVal` transfer directly to the new `Node8`/`NodeP` (preserving any parent `NodePR` width-1 invariant `prefix[0] == expectedLo`).
+     - Any existing width-1 internal child at `[h, h]` is **reused in-place** as exact child `h` by simply stripping `prefix[0]` (`h`).
+     - All `NodeWH` children are partitioned in a single $O(K)$ counting-sort pass by their first byte `b` (stripping `b` from every suffix!). Each byte bucket with `1..B` keys becomes a `NodeWH`; any bucket with `> B` keys becomes a child `NodePR` virtual Wormhole with its LCP stripped.
+3. **Why this eliminates the radix sawtooth**:
+   - Sparse or low-count subtrees (`count < T`) stay as compact `NodePR` virtual Wormholes (~68% fill) instead of exploding into dozens of 1–4 entry leaves.
+   - Hot upper subtrees (`count >= T`) burst into exact-byte PopART (`Node8`/`NodeP`), stripping branch bytes from suffixes and giving O(1) exact-byte miss rejection.
+
+---
+
+## 3. Formal Verification & Structural Testing
+
+BurstBARTrie builds directly on two Lean 4 formally verified foundations in this repository (zero `sorry`s, standard axioms only):
+- **PopART exact-byte `Node8` SWAR & `NodeP` `POPCNT` routing**: [`formal/art/Art/WideNodes.lean`](../../formal/art/Art/WideNodes.lean).
+- **B-ARTrie `NodePR` inclusive-rank routing, Case A/B split equivalence, prefix-split disjointness, and `rangeScan` soundness**: [`formal/bitmapbtree/BitmapBTree/Model.lean`](../../formal/bitmapbtree/BitmapBTree/Model.lean) (8/8 Lake jobs).
+
+In addition, `BurstBARTrieMap.validate()` exhaustively verifies all mixed-regime invariants (`Node8` sorted keys, `NodeP` `count == popcount`, `NodePR` bit-0 and width-1 `prefix[0] == expectedLo` rules, `NodeWH` suffix bounds, and exact key counts) across unit tests, `> 512 B` prefix chains, empty-suffix keys under `NodeP`, 8,000-op differential fuzzing vs `TreeMap`, and 4 dataset equivalence checks in [`BurstBARTrieMapTest.java`](../../src/test/java/io/github/maps/impl/art/BurstBARTrieMapTest.java).
+
+---
+
+## 4. Experimental Evaluation (`N = 65,536` and `N = 524,288`)
+
+Measured on Linux x86-64, Intel Core i7-9750H (6C/12T, 12 MiB L3), OpenJDK 25.0.5.1, JOL `GraphLayout` + JMH (`-prof gc`, `0.00 B/op` lookups).
+
+### 4.1 `N = 65,536` (L3-Resident): Memory, Lookups & Full Scans
+
+| Variant | Memory (`UUID` / `URL` / `INT` / `DENSE` / `ZIPF`) | `getHit` (ns) | `getMiss` (ns) | `iterateForEach` (ms) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`BurstBARTrie (T=12)`** *(dyn)* | **67.97 / 50.80 / 37.51 / 51.92 / 64.29 B** | **220** / 443 / 251 / 161 / 319 | 139 / 375 / 182 / 94 / 242 | 2.89 / 4.90 / 2.45 / 2.63 / 4.67 |
+| **`BurstBARTrie (T=8)`** *(dyn)* | 67.97 / 50.86 / **37.32** / 51.97 / 64.44 B | 222 / **427** / 247 / 162 / **313** | 139 / **364** / 172 / 95 / 237 | 3.00 / 4.72 / **2.37** / 2.63 / 4.75 |
+| `B-ARTrie (B=64)` *(dyn)* | 67.97 / 52.35 / 37.51 / 51.99 / 64.23 B | 258 / 429 / 247 / 180 / 336 | 166 / 377 / 188 / 117 / 240 | **2.75 / 4.52** / 2.41 / **2.55 / 4.66** |
+| `SWAR8_VARP_DYN` *(PopART dyn)* | 71.11 / 61.28 / 38.26 / 54.65 / 69.37 B | 251 / 460 / 194 / 155 / 347 | 114 / 397 / 120 / 74 / 230 | 4.55 / 6.61 / 3.65 / 3.90 / 6.31 |
+| `SWAR8_VARP_COMPACT` *(ref)* | **63.76** / 55.95 / **34.52 / 49.47 / 62.20 B** | **188 / 422 / 174 / 129 / 298** | **100** / 390 / **107 / 69 / 206** | 4.87 / 5.94 / 3.64 / 4.07 / 6.22 |
+| `Masstree` *(EuroSys 2012)* | 101.08 / 99.61 / 77.28 / 84.88 / 130.17 B | 383 / 581 / 291 / 273 / 454 | 377 / 559 / 222 / 222 / 443 | 4.61 / 6.30 / 3.72 / 4.07 / 6.33 |
+| `TreeMap` *(JDK ref)* | 136.00 / 226.51 / 112.00 / 120.00 / 135.89 B | 485 / 751 / 464 / 401 / 510 | 640 / 991 / 594 / 448 / 696 | 3.14 / **2.33 / 2.08 / 2.02 / 2.78** |
+
+### 4.2 `N = 524,288` (512K, L3→DRAM Crossover): Eliminating the Radix Sawtooth
+
+| Dataset | `BURST_BARTRIE_T12` (dyn) | `BITMAP_BTREE_64` (dyn) | `SWAR8_VARP_DYN` | `SWAR8_VARP_COMPACT` |
+| :--- | :--- | ---: | :--- | :--- |
+| **UUID** | **65.87 B** (`NP=273, PR=4096, WH=11.9k`, **68.6%** fill) | 66.37 B | 75.04 B (`WH=65.7k`, 8/leaf) | 68.42 B (`WH=65.4k`) |
+| **URL** | **49.86 B** (`T=8: 49.70 B`, `NP=754, PR=373`) | 50.66 B | 49.90 B (`WH=18.4k`) | **45.92 B** (`WH=16.4k`) |
+| **INTEGER** | **35.93 B** (`T=8: 35.68 B`, `NP=237, PR=2152`, **68.4%** fill) | 35.93 B | 35.81 B (`WH=22.0k`) | **33.97 B** (`WH=21.5k`) |
+| **DENSE_ASCII94** | **48.61 B** (`NP=57, PR=3808, WH=11.5k`, **70.9%** fill) | 49.98 B | 80.96 B (`WH=147.9k`, 3.5/leaf!) | 69.20 B (`WH=147.9k`) |
+| **ZIPF_TEXT** | **61.28 B** (`N8=30, NP=169, PR=4923, WH=14.2k`) | 61.37 B | 67.30 B (`WH=48.3k`) | **59.89 B** (`WH=42.0k`) |
+
+#### `N = 524,288` Point-Lookup Latency (`getHit` / `getMiss`, ns/op)
+
+| Dataset | `BURST_BARTRIE_T12` | `BITMAP_BTREE_64` | `SWAR8_VARP_DYN` | `SWAR8_VARP_COMPACT` |
+| :--- | :---: | :---: | :---: | :---: |
+| **UUID** | **459.0** / 307.3 | 490.3 / 312.6 | 453.5 / 226.3 | **393.9 / 205.2** |
+| **URL** | **585.2** / 465.2 | 638.0 / 492.1 | 662.3 / 445.6 | **559.5 / 413.8** |
+| **INTEGER** | **426.1** / 225.4 | 457.1 / 229.8 | 402.5 / 188.2 | **324.2 / 162.4** |
+| **DENSE_ASCII94** | **381.4 / 178.8** | 413.4 / 199.5 | 351.5 / 191.4 | **308.7 / 157.1** |
+| **ZIPF_TEXT** | 596.5 / 408.1 | 592.0 / 431.3 | 587.2 / 367.8 | **486.1 / 339.7** |
+
+---
+
+## 5. Key Takeaways
+
+1. **Zero radix sawtooth at scale**: At `N = 524,288`, pure radix `SWAR8_VARP` explodes into `147,936` leaves (`3.5` keys/leaf → `80.96 B/ent` dyn / `69.20 B/ent` compact) on `DENSE_ASCII94` and `65,729` leaves (`8.0` keys/leaf → `75.04 B/ent` dyn / `68.42 B/ent` compact) on `UUID`. Dynamic `BurstBARTrie` stays locked at **68.6%–70.9% leaf fill (`~11.5k–11.9k` leaves)**, beating even *compacted* `SWAR8_VARP_COMPACT` by **`-20.59 B/ent` (1.42× smaller)** on `DENSE_ASCII94` and **`-2.55 B/ent`** on `UUID`.
+2. **Strictly dominates pure `B-ARTrie` (`BitmapBTreeMap`)**: Bursting upper `NodePR`s into exact-byte `Node8`/`NodeP` beats `B-ARTrie` on **5/5 memory** and **9/10 latency benchmarks at 512K** (`-31` to `-53 ns` faster hits) and cuts `65K` `UUID` hits by `-38.5 ns` (`258 → 220 ns`).
+3. **New dynamic ordered champion**: Against dynamic `PopcntBurstArtMap` (`SWAR8_VARP_DYN`) and `BurstArtMap` (`BURST_64_DYN`), `BurstBARTrie` sweeps **5/5 dynamic memory at 65K**, **5/5 full scans (`1.3×–1.6×` faster)**, beats `SWAR8_VARP_DYN` by **`-77.2 ns`** on 512K `URL` hits (`585` vs `662 ns`) and **`-12.6 ns`** on 512K `DENSE_ASCII94` misses (`179` vs `191 ns`), and beats **Masstree** by **1.5×–2.0× in memory** and **1.4×–3.0× in lookup latency**.

@@ -20,11 +20,11 @@ class BurstBARTrieMapTest {
     private static final Comparator<byte[]> UNSIGNED_BYTES = Arrays::compareUnsigned;
 
     @Test
-    void testEmptyPrefixChainsAndWordBoundaries() {
-        BurstBARTrieMap<Integer> map = new BurstBARTrieMap<>(8);
+    void testEmptyPrefixChainsAndVirtualWormholeBurst() {
+        // Small leafCap=8 and burstThreshold=6 so NodePR -> Node8/NodeP bursts trigger repeatedly
+        BurstBARTrieMap<Integer> map = new BurstBARTrieMap<>(8, 6);
         TreeMap<byte[], Integer> ref = new TreeMap<>(UNSIGNED_BYTES);
 
-        // Empty key, shared prefixes, >255 and >512 byte shared prefixes, and 0x00/0x3F/0x40/0x7F/0x80/0xFF boundaries
         List<byte[]> keys = new ArrayList<>();
         keys.add(new byte[0]);
         keys.add("user".getBytes(StandardCharsets.UTF_8));
@@ -41,11 +41,15 @@ class BurstBARTrieMapTest {
                 keys.add(k);
             }
         }
-        // Force Node8R -> NodePR promotion (more than 8 distinct range splits)
+        // Trigger NodePR -> NodeP burst (30 distinct first bytes) + child NodePRs + prefix splits on ART nodes
         for (int b = 0; b < 30; b++) {
             for (int j = 0; j < 10; j++) {
                 keys.add(new byte[]{(byte) (b * 8), (byte) j});
             }
+        }
+        // Trigger exact-length 1-byte keys (empty suffix under NodeP!)
+        for (int b = 0; b < 30; b++) {
+            keys.add(new byte[]{(byte) (b * 8)});
         }
 
         int val = 0;
@@ -56,8 +60,8 @@ class BurstBARTrieMapTest {
         }
 
         BurstBARTrieMap.Stats st = map.validate();
-        assertTrue(st.node8RCount() > 0, "Expected Node8R nodes, got " + st);
-        assertTrue(st.nodePRCount() > 0, "Expected NodePR promotion, got " + st);
+        assertTrue(st.burstCount() > 0, "Expected NodePR -> ART bursts, got " + st);
+        assertTrue(st.nodePCount() > 0 || st.node8Count() > 0, "Expected ART nodes on top, got " + st);
 
         for (Map.Entry<byte[], Integer> e : ref.entrySet()) {
             assertEquals(e.getValue(), map.getBytes(e.getKey()));
@@ -77,15 +81,14 @@ class BurstBARTrieMapTest {
 
     @Test
     void testDifferentialFuzzingSkewedAndRandom() {
-        BurstBARTrieMap<Integer> map = new BurstBARTrieMap<>(16);
+        BurstBARTrieMap<Integer> map = new BurstBARTrieMap<>(16, 6);
         TreeMap<byte[], Integer> ref = new TreeMap<>(UNSIGNED_BYTES);
         Random rng = new Random(0xBA47B1EL);
 
-        for (int step = 0; step < 6_000; step++) {
+        for (int step = 0; step < 8_000; step++) {
             byte[] k;
             int kind = rng.nextInt(10);
             if (kind < 5) {
-                // 90% skewed single byte + random suffix
                 int len = 1 + rng.nextInt(16);
                 k = new byte[len];
                 k[0] = (rng.nextInt(10) < 9) ? (byte) 0x7F : (byte) rng.nextInt(256);
@@ -103,9 +106,9 @@ class BurstBARTrieMapTest {
             }
             if ((step & 63) == 0) map.validate();
         }
-        map.validate();
+        BurstBARTrieMap.Stats st = map.validate();
+        assertTrue(st.burstCount() > 0, "Expected virtual Wormhole bursts in fuzz test");
 
-        // Verify all keys and 50 random rangeScans
         List<byte[]> allKeys = new ArrayList<>(ref.keySet());
         for (Map.Entry<byte[], Integer> e : ref.entrySet()) {
             assertEquals(e.getValue(), map.getBytes(e.getKey()));
@@ -131,9 +134,10 @@ class BurstBARTrieMapTest {
     void testDatasetsEquivalence() {
         for (KeyType kt : new KeyType[]{KeyType.UUID, KeyType.URL, KeyType.ZIPF_TEXT, KeyType.ZIPF_URL}) {
             Dataset ds = Dataset.generate(kt, 4096);
-            BurstBARTrieMap<Integer> map = BurstBARTrieMap.fromObjectArrays(ds.presentKeys, ds.values);
+            BurstBARTrieMap<Integer> map = new BurstBARTrieMap<>(64, 8);
             TreeMap<String, Integer> ref = new TreeMap<>();
             for (int i = 0; i < ds.presentKeys.length; i++) {
+                map.put((String) ds.presentKeys[i], (Integer) ds.values[i]);
                 ref.put((String) ds.presentKeys[i], (Integer) ds.values[i]);
             }
             BurstBARTrieMap.Stats st = map.validate();
