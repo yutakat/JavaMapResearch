@@ -1,6 +1,6 @@
 # PopART: Simplifying Adaptive Radix Trees with Capacity-Agnostic `POPCNT`-Indexed Bitmap Nodes
 
-> **Technical Note / Research Paper** — Companion to [`PopcntBurstArtMap.java`](../../src/main/java/io/github/maps/impl/art/PopcntBurstArtMap.java), [`WideArenaArtMap.java`](../../src/main/java/io/github/maps/impl/art/WideArenaArtMap.java), [`HybridArtEngine.java`](../../src/main/java/io/github/maps/impl/hybridart/HybridArtEngine.java), [`BytePopcntArtMemTable.java`](../../src/main/java/io/github/maps/impl/lsm/BytePopcntArtMemTable.java), and the Lean 4 formalization [`formal/art/Art/WideNodes.lean`](../../formal/art/Art/WideNodes.lean).
+> **Technical Note / Research Paper** — Companion to [`PopcntBurstArtMap.java`](../../src/main/java/io/github/maps/impl/art/PopcntBurstArtMap.java), [`ImmutablePopArtMap.java`](../../src/main/java/io/github/maps/impl/art/ImmutablePopArtMap.java), [`ImmutableBurstArtMap.java`](../../src/main/java/io/github/maps/impl/art/ImmutableBurstArtMap.java), [`WideArenaArtMap.java`](../../src/main/java/io/github/maps/impl/art/WideArenaArtMap.java), [`HybridArtEngine.java`](../../src/main/java/io/github/maps/impl/hybridart/HybridArtEngine.java), [`BytePopcntArtMemTable.java`](../../src/main/java/io/github/maps/impl/lsm/BytePopcntArtMemTable.java), and the Lean 4 formalization [`formal/art/Art/WideNodes.lean`](../../formal/art/Art/WideNodes.lean).
 
 ---
 
@@ -189,6 +189,33 @@ Applying PopART (`Node8 + NodeP`) to our on-disk storage engines (from [`docs/di
 - **On-Disk `HybridArtEngine`**: Replacing `Node4/16/48/256` with `KIND_NODE8` + `KIND_NODEP` (with 3-instruction `O(1)` predecessor lookup) cut `STRING` `getHit` by **−50 ns** (`625 → 575 ns`) and `putUpdate` by **−53 / −136 ns** (`637/1,168 → 584/1,032 ns`), enabling `HYBRID_ART` to beat `BPLUS_TREE` on **both `INTEGER` (`307/534` vs `343/556 ns` hit; `423/821` vs `448/878 ns` update) and `STRING` (`575` vs `620 ns` hit; `584/1,032` vs `631/1,122 ns` update)** while using **4.04× less disk space** on URLs.
 - **On-Disk `LsmEngine` MemTable**: Replacing `TreeMap<Object, byte[]>` with `BytePopcntArtMemTable` (zero-escaping `SWAR8_VARP` ART) boosted `INTEGER` `putUpdate` by **1.44×–1.53×** (`2,282/2,594 → 1,581/1,697 ns`) and cut `INTEGER` `getHit` by **−60 / −89 ns** (`438/750 → 378/661 ns`).
 
+### 5.4 Real-World Use Case: Exact-Fit Immutable PopART & Flat-Arena Immutable Burst-ART
+
+PopART's variable-sized `Node8` (`12 + ceil4(pLen) + count × 4 B`) and `NodeP` (`36 + ceil4(pLen) + count × 4 B`) layouts are an ideal fit for **immutable snapshot / read-only dictionary workloads** (e.g., frozen routing tables, feature stores, and read-only indexes), where all mutation slack and per-leaf JVM object headers can be eliminated completely:
+
+- **`ImmutablePopArtMap<V>`** ([`ImmutablePopArtMap.java`](../../src/main/java/io/github/maps/impl/art/ImmutablePopArtMap.java)): Packs every exact-fit `Node8` and `NodeP` into a single `byte[] nodeArena` and all leaf suffixes into a CSR `byte[] suffixArena` + `int[] leafOff` (`4 B/entry` metadata) + `Object[] vals` — **only `5` structural heap objects total** (`0` dead bytes, `0 B/op` ASCII `get`).
+- **`ImmutableBurstArtMap<V>`** ([`ImmutableBurstArtMap.java`](../../src/main/java/io/github/maps/impl/art/ImmutableBurstArtMap.java)): Pairs exact-fit PopART (`Node8` + `NodeP`) with **arena-packed flat `NodeWH` leaves** inside a single `byte[] leafArena` (`8 B` header with `valBase` + per-leaf LCP + `ceil8(count)` SWAR tags + `2 B` unsigned CSR offsets + sorted suffixes) — **only `4` structural heap objects total** (down from `72k–89k` objects in mutable `PopcntBurstArtMap`, saving `~64 B/leaf` of JVM headers and requiring zero sorting on `forEach`).
+
+Measured on the same machine (`N = 65,536`, OpenJDK 25, [`ImmutableArtVariantsBenchmark.java`](../../src/main/java/io/github/maps/bench/ImmutableArtVariantsBenchmark.java)):
+
+| Variant (`N = 65,536`, incl. 16 B vals) | Struct Objs | `UUID` Mem | `URL` Mem | `INTEGER` Mem | `DENSE_ASCII94` Mem | `ZIPF_TEXT` Mem |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`IMM_POPART`** *(exact-fit PopART)* | **5** | 66.24 B | 50.85 B | 39.41 B | 49.06 B | 61.46 B |
+| **`IMM_BURST_64`** *(PopART + flat `NodeWH`)* | **4** | 57.42 B | **44.30 B** | **29.79 B** | **42.17 B** | **53.37 B** |
+| `HOPE_IMM_ART_ALM` *(HOPE-compressed ART)* | ~140 | **52.72 B** | 51.14 B | 41.64 B | 51.48 B | 58.90 B |
+| `SWAR8_VARP_COMPACT` *(mutable PopART)* | 72k–89k | 63.76 B | 55.95 B | 34.52 B | 49.47 B | 62.20 B |
+| `STRING_ARENA_ART` *(mutable classic ART)* | ~130 | 68.67 B | 55.61 B | 43.42 B | 59.19 B | 71.53 B |
+
+| Variant | `getHit` (`UUID`/`URL`/`INT`/`D94`/`ZIPF`, ns) | `getMiss` (`UUID`/`URL`/`INT`/`D94`/`ZIPF`, ns) | `iterateForEach` (`UUID`/`URL`/`INT`/`D94`/`ZIPF`, ms) |
+| :--- | :---: | :---: | :---: |
+| **`IMM_POPART`** | 201 / 345 / **167** / 137 / 335 | 166 / 334 / 119 / 119 / 303 | 5.32 / 6.59 / 4.39 / 4.31 / 7.56 |
+| **`IMM_BURST_64`** | 199 / **328** / 175 / 129 / 302 | 119 / **289** / 118 / 72 / 223 | **3.95 / 5.79 / 3.53 / 3.87** / 6.43 |
+| `HOPE_IMM_ART_ALM` | 456 / 1,635 / 187 / 258 / 1,197 | 476 / 1,511 / 137 / 277 / 1,186 | 59.15 / 105.79 / 18.97 / 43.31 / 80.24 |
+| `SWAR8_VARP_COMPACT` | **189** / 421 / 170 / 129 / **298** | **95** / 373 / **105 / 67 / 201** | 4.48 / 6.04 / 3.58 / 3.94 / **6.32** |
+| `STRING_ARENA_ART` | 216 / 442 / 194 / **120** / 363 | 200 / 414 / 113 / 109 / 366 | 6.97 / 11.99 / 6.51 / 6.65 / 11.81 |
+
+**Finding 3**: Even with **zero key compression**, exact-fit flat-arena **`ImmutableBurstArtMap` (`IMM_BURST_64`)** beats HOPE-ALM compressed `HopeImmutableArtMap` on **4/5 datasets in memory** (`URL`: **`44.30` vs `51.14 B/ent`** — even smaller than `BLOCK_PREFIX_OPT_FSST` `SwissCsrStringMap` `46.10 B/ent`!; `INTEGER`: `29.79` vs `41.64 B/ent`), while running **1.1×–5.2× faster on lookups** and **5.4×–18.3× faster on scans** (`5.79` vs `105.79 ms` on `URL`) with **only 4 structural heap objects**. Pure **`ImmutablePopArtMap`** likewise beats mutable `StringArenaArtMap` by **−2.4 to −10.1 B/ent** across all 5 datasets, runs **1.3×–1.8× faster on scans**, and sets the fastest overall `INTEGER` `getHit` (`167.0 ns`).
+
 ---
 
 ## 6. Trade-Offs & When to Choose Classic ART or `Node256`
@@ -202,4 +229,4 @@ PopART is not without trade-offs:
 
 ## 7. Summary
 
-**PopART** demonstrates that modern hardware `POPCNT` enables a cleaner point in the radix-tree design space between Judy Arrays and classic ART: **two internal node types (`Node8` SWAR + capacity-agnostic `NodeP`)**, **zero SIMD**, **formal verification in Lean 4**, **`O(1)` predecessor routing**, and **state-of-the-art memory and latency** across in-memory Burst-ART, on-disk Hybrid-ART, and LSM-Tree MemTables.
+**PopART** demonstrates that modern hardware `POPCNT` enables a cleaner point in the radix-tree design space between Judy Arrays and classic ART: **two internal node types (`Node8` SWAR + capacity-agnostic `NodeP`)**, **zero SIMD**, **formal verification in Lean 4**, **`O(1)` predecessor routing**, and **state-of-the-art memory and latency** across mutable Burst-ART, exact-fit immutable snapshots (`ImmutablePopArtMap` / `ImmutableBurstArtMap`, `4–5` structural objects), on-disk Hybrid-ART, and LSM-Tree MemTables.
