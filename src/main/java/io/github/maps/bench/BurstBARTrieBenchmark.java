@@ -5,6 +5,7 @@ import io.github.maps.dataset.KeyType;
 import io.github.maps.impl.art.BitmapBTreeMap;
 import io.github.maps.impl.art.BurstArtMap.SuffixMode;
 import io.github.maps.impl.art.BurstBARTrieMap;
+import io.github.maps.impl.art.CritBitBurstArtMap;
 import io.github.maps.impl.art.PopcntBurstArtMap;
 import io.github.maps.impl.art.PopcntBurstArtMap.TierMode;
 import io.github.maps.impl.art.StringArenaArtMap;
@@ -47,6 +48,7 @@ public class BurstBARTrieBenchmark {
         BURST_BARTRIE_T8,
         BURST_BARTRIE_T12,
         BURST_BARTRIE_T16,
+        CRITBIT_T12,
         BITMAP_BTREE_64,
         SWAR8_VARP_DYN,
         SWAR8_VARP_COMPACT
@@ -166,6 +168,7 @@ public class BurstBARTrieBenchmark {
         public int size;
 
         BurstBARTrieMap<Integer> bbar;
+        CritBitBurstArtMap<Integer> cbit;
         BitmapBTreeMap<Integer> bbt;
         PopcntBurstArtMap<Integer> swar;
 
@@ -194,6 +197,10 @@ public class BurstBARTrieBenchmark {
                     bbar = new BurstBARTrieMap<>(64, 16);
                     for (int i = 0; i < ld.keys().length; i++) bbar.putBytes(ld.byteKeys()[i], ld.vals()[i]);
                 }
+                case CRITBIT_T12 -> {
+                    cbit = new CritBitBurstArtMap<>(64, 12, 32);
+                    for (int i = 0; i < ld.keys().length; i++) cbit.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                }
                 case BITMAP_BTREE_64 -> {
                     bbt = new BitmapBTreeMap<>(64);
                     for (int i = 0; i < ld.keys().length; i++) bbt.putBytes(ld.byteKeys()[i], ld.vals()[i]);
@@ -215,6 +222,7 @@ public class BurstBARTrieBenchmark {
         String k = s.hits[s.c0++ & s.probeMask];
         return switch (s.subject) {
             case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.get(k);
+            case CRITBIT_T12 -> s.cbit.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
         };
@@ -225,6 +233,7 @@ public class BurstBARTrieBenchmark {
         String k = s.misses[s.c1++ & s.probeMask];
         return switch (s.subject) {
             case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.get(k);
+            case CRITBIT_T12 -> s.cbit.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
         };
@@ -236,6 +245,7 @@ public class BurstBARTrieBenchmark {
         long[] sum = new long[1];
         switch (s.subject) {
             case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.rangeScan(null, (k, v) -> sum[0] += k.length + v);
+            case CRITBIT_T12 -> s.cbit.rangeScan((k, v) -> sum[0] += k.length + v);
             case BITMAP_BTREE_64 -> s.bbt.rangeScan(null, (k, v) -> sum[0] += k.length + v);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.forEach((k, v) -> sum[0] += k.length() + v);
         }
@@ -264,6 +274,15 @@ public class BurstBARTrieBenchmark {
                         st.node8Count(), st.nodePCount(), st.nodePRCount(), st.nodeWHCount(),
                         st.burstCount(), 100.0 * st.avgLeafFill() / 64.0);
             }
+
+            CritBitBurstArtMap<Integer> cbit = new CritBitBurstArtMap<>(64, 12, 32);
+            for (int i = 0; i < n; i++) cbit.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+            CritBitBurstArtMap.Stats scb = cbit.stats();
+            GraphLayout glCb = GraphLayout.parseInstance(cbit);
+            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | N8=%d NP=%d CB=%d WH=%d bursts=%d fill=%.1f%%%n",
+                    "CRITBIT_T12", (double) glCb.totalSize() / n, glCb.totalCount(),
+                    scb.node8Count(), scb.nodePCount(), scb.critBitCount(), scb.nodeWHCount(),
+                    scb.burstCount(), 100.0 * scb.avgLeafFill() / 64.0);
 
             BitmapBTreeMap<Integer> bbt64 = new BitmapBTreeMap<>(64);
             for (int i = 0; i < n; i++) bbt64.putBytes(ld.byteKeys()[i], ld.vals()[i]);
