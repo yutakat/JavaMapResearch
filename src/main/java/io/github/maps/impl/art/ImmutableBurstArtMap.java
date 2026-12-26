@@ -155,7 +155,12 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
         return buildFromSorted(sortedKeys, sortedVals, idx[0], leafCap, ascii[0]);
     }
 
-    private static <V> ImmutableBurstArtMap<V> buildFromSorted(byte[][] keys, Object[] vals, int n, int leafCap, boolean ascii) {
+    static <V> ImmutableBurstArtMap<V> empty(int leafCap) {
+        return new ImmutableBurstArtMap<>(TAG_EMPTY, 0, leafCap, true, EMPTY_BYTES, EMPTY_BYTES, new Object[0], 0, 0, 0);
+    }
+
+    static <V> ImmutableBurstArtMap<V> buildFromSorted(byte[][] keys, Object[] vals, int n, int leafCap, boolean ascii) {
+        if (n == 0) return empty(leafCap);
         Builder b = new Builder(keys, leafCap);
         int root = b.build(0, n, 0);
         return new ImmutableBurstArtMap<>(
@@ -609,6 +614,100 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
     }
 
     /* ===================== Zero-Sort Ordered Iteration ===================== */
+
+    @FunctionalInterface
+    public interface RawConsumer<V> {
+        void accept(byte[] keyBuf, int keyLen, V value);
+    }
+
+    public void forEachRawBytes(RawConsumer<V> action) {
+        Objects.requireNonNull(action);
+        if (size == 0) return;
+        byte[][] path = {new byte[256]};
+        forEachRawDfs(root, path, 0, action);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void forEachRawDfs(int ref, byte[][] path, int depth, RawConsumer<V> action) {
+        int tag = ref >>> TAG_SHIFT;
+        int id = ref & ID_MASK;
+        if (tag == TAG_LEAF) {
+            byte[] la = this.leafArena;
+            int base = id << 2;
+            int valIdx = (int) INT_LE.get(la, base);
+            int slen = (int) INT_LE.get(la, base + 4);
+            ensurePath(path, depth + slen);
+            if (slen > 0) System.arraycopy(la, base + 8, path[0], depth, slen);
+            action.accept(path[0], depth + slen, (V) vals[valIdx]);
+            return;
+        }
+        if (tag == TAG_NODEWH) {
+            byte[] la = this.leafArena;
+            int base = id << 2;
+            int hdr = (int) INT_LE.get(la, base);
+            int count = hdr & 0xFF;
+            boolean wideOff = (hdr & (1 << 8)) != 0;
+            int pLen = (hdr >>> 9) & 0xFF;
+            int valBase = (int) INT_LE.get(la, base + 4);
+            if (pLen > 0) {
+                ensurePath(path, depth + pLen);
+                System.arraycopy(la, base + WH_PREFIX_OFF, path[0], depth, pLen);
+                depth += pLen;
+            }
+            int tagsOff = base + WH_PREFIX_OFF + ceil4(pLen);
+            int offsOff = tagsOff + ceil8(count);
+            int sufBase = offsOff + (wideOff ? ((count + 1) << 2) : ceil4((count + 1) << 1));
+            for (int i = 0; i < count; i++) {
+                int sStart = wideOff ? (int) INT_LE.get(la, offsOff + (i << 2))
+                        : ((short) SHORT_LE.get(la, offsOff + (i << 1)) & 0xFFFF);
+                int sEnd = wideOff ? (int) INT_LE.get(la, offsOff + ((i + 1) << 2))
+                        : ((short) SHORT_LE.get(la, offsOff + ((i + 1) << 1)) & 0xFFFF);
+                int slen = sEnd - sStart;
+                ensurePath(path, depth + slen);
+                if (slen > 0) System.arraycopy(la, sufBase + sStart, path[0], depth, slen);
+                action.accept(path[0], depth + slen, (V) vals[valBase + i]);
+            }
+            return;
+        }
+        byte[] na = this.nodeArena;
+        int base = id << 2;
+        int hdr = (int) INT_LE.get(na, base);
+        int count = (hdr >>> 3) & 0x1FF;
+        int pLen = (hdr >>> 12) & 0xFF;
+        boolean hasTerm = (hdr & (1 << 20)) != 0;
+        int pOffRel = (tag == TAG_NODE8) ? N8_PREFIX_OFF : NP_PREFIX_OFF;
+        if (pLen > 0) {
+            ensurePath(path, depth + pLen);
+            System.arraycopy(na, base + pOffRel, path[0], depth, pLen);
+            depth += pLen;
+        }
+        int chOff = base + pOffRel + ceil4(pLen);
+        if (hasTerm) {
+            int termIdx = (int) INT_LE.get(na, chOff + (count << 2));
+            action.accept(path[0], depth, (V) vals[termIdx]);
+        }
+        ensurePath(path, depth + 1);
+        if (tag == TAG_NODE8) {
+            long keys = (long) LONG_LE.get(na, base + N8_KEYS_OFF);
+            for (int i = 0; i < count; i++) {
+                path[0][depth] = (byte) ((keys >>> (i << 3)) & 0xFFL);
+                forEachRawDfs((int) INT_LE.get(na, chOff + (i << 2)), path, depth + 1, action);
+            }
+        } else {
+            int bmOff = base + NP_BM_OFF;
+            int slot = 0;
+            for (int wi = 0; wi < 4; wi++) {
+                long bits = (long) LONG_LE.get(na, bmOff + (wi << 3));
+                while (bits != 0L) {
+                    int b = (wi << 6) | Long.numberOfTrailingZeros(bits);
+                    bits &= bits - 1L;
+                    path[0][depth] = (byte) b;
+                    forEachRawDfs((int) INT_LE.get(na, chOff + (slot << 2)), path, depth + 1, action);
+                    slot++;
+                }
+            }
+        }
+    }
 
     @Override
     public void forEach(BiConsumer<? super String, ? super V> action) {
