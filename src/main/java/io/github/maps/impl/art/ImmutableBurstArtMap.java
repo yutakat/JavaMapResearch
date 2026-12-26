@@ -57,6 +57,7 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
     private static final int TAG_NODE8  = 1;
     private static final int TAG_NODEP  = 2;
     private static final int TAG_NODEWH = 3;
+    private static final int TAG_LEAF   = 4;
 
     private static final int N8_KEYS_OFF   = 4;
     private static final int N8_PREFIX_OFF = 12;
@@ -184,6 +185,9 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
 
         int build(int lo, int hi, int depth) {
             int count = hi - lo;
+            if (count == 1) {
+                return allocSingleLeaf(lo, depth);
+            }
             if (count <= leafCap) {
                 return allocNodeWH(lo, hi, depth);
             }
@@ -222,6 +226,25 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
                 return allocNode8(first, depth, cp, childBytes, childRefs, cCount, hasTerm, termValIdx);
             }
             return allocNodeP(first, depth, cp, childBytes, childRefs, cCount, hasTerm, termValIdx);
+        }
+
+        private int allocSingleLeaf(int valIdx, int depth) {
+            nodeWHCount++;
+            byte[] k = keys[valIdx];
+            int slen = k.length - depth;
+            int totalBytes = ceil4(8 + slen);
+            int words = totalBytes >>> 2;
+            int needBytes = (leafWordPos + words) << 2;
+            if (needBytes > leafBuf.length) {
+                leafBuf = Arrays.copyOf(leafBuf, Math.max(needBytes, leafBuf.length << 1));
+            }
+            int wordOff = leafWordPos;
+            leafWordPos += words;
+            int base = wordOff << 2;
+            INT_LE.set(leafBuf, base, valIdx);
+            INT_LE.set(leafBuf, base + 4, slen);
+            if (slen > 0) System.arraycopy(k, depth, leafBuf, base + 8, slen);
+            return makeRef(TAG_LEAF, wordOff);
         }
 
         private int allocNodeWH(int lo, int hi, int depth) {
@@ -368,6 +391,17 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
         while (ref != TAG_EMPTY) {
             int tag = ref >>> TAG_SHIFT;
             int id = ref & ID_MASK;
+            if (tag == TAG_LEAF) {
+                int base = id << 2;
+                byte[] la = this.leafArena;
+                int sLen = (int) INT_LE.get(la, base + 4);
+                if (slen - depth != sLen) return null;
+                int pos = base + 8;
+                for (int i = 0; i < sLen; i++) {
+                    if ((la[pos + i] & 0xFF) != s.charAt(depth + i)) return null;
+                }
+                return vals[(int) INT_LE.get(la, base)];
+            }
             if (tag == TAG_NODEWH) {
                 return getFromWhAscii(id << 2, s, depth, slen);
             }
@@ -477,6 +511,14 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
         while (ref != TAG_EMPTY) {
             int tag = ref >>> TAG_SHIFT;
             int id = ref & ID_MASK;
+            if (tag == TAG_LEAF) {
+                int base = id << 2;
+                byte[] la = this.leafArena;
+                int sLen = (int) INT_LE.get(la, base + 4);
+                if (len - depth != sLen) return null;
+                return Arrays.equals(la, base + 8, base + 8 + sLen, key, off + depth, off + len)
+                        ? (V) vals[(int) INT_LE.get(la, base)] : null;
+            }
             if (tag == TAG_NODEWH) {
                 return (V) getFromWhBytes(id << 2, key, off + depth, len - depth);
             }
@@ -580,6 +622,16 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
     private void forEachDfs(int ref, byte[][] path, int depth, BiConsumer<? super String, ? super V> action) {
         int tag = ref >>> TAG_SHIFT;
         int id = ref & ID_MASK;
+        if (tag == TAG_LEAF) {
+            byte[] la = this.leafArena;
+            int base = id << 2;
+            int valIdx = (int) INT_LE.get(la, base);
+            int slen = (int) INT_LE.get(la, base + 4);
+            ensurePath(path, depth + slen);
+            if (slen > 0) System.arraycopy(la, base + 8, path[0], depth, slen);
+            action.accept(decodeKey(path[0], depth + slen), (V) vals[valIdx]);
+            return;
+        }
         if (tag == TAG_NODEWH) {
             byte[] la = this.leafArena;
             int base = id << 2;

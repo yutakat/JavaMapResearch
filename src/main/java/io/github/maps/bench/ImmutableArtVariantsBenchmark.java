@@ -204,6 +204,10 @@ public class ImmutableArtVariantsBenchmark {
     }
 
     public static void main(String[] args) {
+        if (args.length > 0 && "sweep".equals(args[0])) {
+            runFillSweep();
+            return;
+        }
         int n = args.length > 0 ? Integer.parseInt(args[0]) : 65536;
         System.out.printf("=== Immutable PopART & Burst-ART vs HopeImmutableArtMap & Mutable Variants JOL Report (N = %,d) ===%n", n);
         for (BenchDataset ds : BenchDataset.values()) {
@@ -266,6 +270,29 @@ public class ImmutableArtVariantsBenchmark {
             gl = GraphLayout.parseInstance(art);
             System.out.printf("  %-20s : %6.2f B/ent | %6d objs%n",
                     "STRING_ARENA_ART", (double) gl.totalSize() / n, gl.totalCount());
+        }
+    }
+
+    private static void runFillSweep() {
+        int[] ns = {10_000, 20_000, 40_000, 65_536, 100_000, 150_000, 200_000, 524_288};
+        System.out.println("=== ImmutableBurstArtMap (B=64) Fill Ratio & Exact-Fit Memory Sweep ===");
+        for (BenchDataset ds : BenchDataset.values()) {
+            System.out.printf("%n--- Dataset = %s ---%n", ds);
+            System.out.printf("  %7s | %7s | %8s | %8s | %9s | %9s | %8s%n",
+                    "N", "fill%", "WH cnt", "keys/WH", "nodeArena", "leafArena", "B/ent*");
+            for (int n : ns) {
+                LoadedData ld = LoadedData.load(ds, n);
+                StringArenaArtMap<Integer> art = StringArenaArtMap.fromObjectArrays(ld.keys(), ld.vals());
+                ImmutableBurstArtMap<Integer> imm = ImmutableBurstArtMap.fromStringArenaArt(art, 64);
+                int[] st = imm.nodeStats(); // [wh, n8, np, naBytes, laBytes]
+                int wh = st[0];
+                double kPerWh = (double) n / wh;
+                double fill = 100.0 * kPerWh / 64.0;
+                // Exact total B/ent incl. 16B Integer vals + 4B Object[] ref + nodeArena + leafArena
+                double bPerEnt = 20.0 + (double) (st[3] + st[4]) / n;
+                System.out.printf("  %6dK | %6.1f%% | %8d | %8.1f | %8dK | %8dK | %7.2f B%n",
+                        n / 1000, fill, wh, kPerWh, st[3] / 1024, st[4] / 1024, bPerEnt);
+            }
         }
     }
 }
