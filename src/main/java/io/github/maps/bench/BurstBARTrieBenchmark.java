@@ -6,6 +6,7 @@ import io.github.maps.impl.art.BitmapBTreeMap;
 import io.github.maps.impl.art.BurstArtMap.SuffixMode;
 import io.github.maps.impl.art.BurstBARTrieMap;
 import io.github.maps.impl.art.CritBitBurstArtMap;
+import io.github.maps.impl.art.LpcBurstTrieMap;
 import io.github.maps.impl.art.PopcntBurstArtMap;
 import io.github.maps.impl.art.PopcntBurstArtMap.TierMode;
 import io.github.maps.impl.art.StringArenaArtMap;
@@ -49,6 +50,7 @@ public class BurstBARTrieBenchmark {
         BURST_BARTRIE_T12,
         BURST_BARTRIE_T16,
         CRITBIT_T12,
+        LPC_BURST,
         BITMAP_BTREE_64,
         SWAR8_VARP_DYN,
         SWAR8_VARP_COMPACT
@@ -169,6 +171,7 @@ public class BurstBARTrieBenchmark {
 
         BurstBARTrieMap<Integer> bbar;
         CritBitBurstArtMap<Integer> cbit;
+        LpcBurstTrieMap<Integer> lpc;
         BitmapBTreeMap<Integer> bbt;
         PopcntBurstArtMap<Integer> swar;
 
@@ -201,6 +204,10 @@ public class BurstBARTrieBenchmark {
                     cbit = new CritBitBurstArtMap<>(64, 12, 32);
                     for (int i = 0; i < ld.keys().length; i++) cbit.putBytes(ld.byteKeys()[i], ld.vals()[i]);
                 }
+                case LPC_BURST -> {
+                    lpc = new LpcBurstTrieMap<>(64);
+                    for (int i = 0; i < ld.keys().length; i++) lpc.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                }
                 case BITMAP_BTREE_64 -> {
                     bbt = new BitmapBTreeMap<>(64);
                     for (int i = 0; i < ld.keys().length; i++) bbt.putBytes(ld.byteKeys()[i], ld.vals()[i]);
@@ -223,6 +230,7 @@ public class BurstBARTrieBenchmark {
         return switch (s.subject) {
             case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.get(k);
             case CRITBIT_T12 -> s.cbit.get(k);
+            case LPC_BURST -> s.lpc.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
         };
@@ -234,6 +242,7 @@ public class BurstBARTrieBenchmark {
         return switch (s.subject) {
             case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.get(k);
             case CRITBIT_T12 -> s.cbit.get(k);
+            case LPC_BURST -> s.lpc.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
         };
@@ -246,6 +255,7 @@ public class BurstBARTrieBenchmark {
         switch (s.subject) {
             case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.rangeScan(null, (k, v) -> sum[0] += k.length + v);
             case CRITBIT_T12 -> s.cbit.rangeScan((k, v) -> sum[0] += k.length + v);
+            case LPC_BURST -> s.lpc.rangeScan((k, v) -> sum[0] += k.length + v);
             case BITMAP_BTREE_64 -> s.bbt.rangeScan(null, (k, v) -> sum[0] += k.length + v);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.forEach((k, v) -> sum[0] += k.length() + v);
         }
@@ -283,6 +293,16 @@ public class BurstBARTrieBenchmark {
                     "CRITBIT_T12", (double) glCb.totalSize() / n, glCb.totalCount(),
                     scb.node8Count(), scb.nodePCount(), scb.critBitCount(), scb.nodeWHCount(),
                     scb.burstCount(), 100.0 * scb.avgLeafFill() / 64.0);
+
+            LpcBurstTrieMap<Integer> lpc = new LpcBurstTrieMap<>(64);
+            for (int i = 0; i < n; i++) lpc.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+            lpc.validate();
+            LpcBurstTrieMap.Stats slpc = lpc.stats();
+            GraphLayout glLpc = GraphLayout.parseInstance(lpc);
+            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | LPC=%d WH=%d dbl=%d fill=%.1f%% strides=%s%n",
+                    "LPC_BURST", (double) glLpc.totalSize() / n, glLpc.totalCount(),
+                    slpc.lpcNodes(), slpc.whLeaves(), slpc.doubles(), slpc.avgLeafFillPct(),
+                    Arrays.toString(Arrays.copyOfRange(slpc.strideHist(), 1, 9)));
 
             BitmapBTreeMap<Integer> bbt64 = new BitmapBTreeMap<>(64);
             for (int i = 0; i < n; i++) bbt64.putBytes(ld.byteKeys()[i], ld.vals()[i]);

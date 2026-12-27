@@ -1,0 +1,5 @@
+name = "lpctrie"
+defaultTargets = ["LpcTrie"]
+
+[[lean_lib]]
+name = "LpcTrie"
