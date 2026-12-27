@@ -159,6 +159,24 @@ To isolate `NodePR` vs. Crit-Bit cleanly, [`CritBitBurstArtMap.java`](../../src/
 
 In short, `NodePR` spends just **~1 B/ent** to buy **1-hop branchless `POPCNT` routing** and **arbitrary byte-median splits** over the information-theoretic Crit-Bit baseline.
 
+### 4.5 Non-Byte-Aligned LPC-Trie Ablation (`LpcBurstTrieMap` & `LpcBurstArtMap`)
+
+Between binary Crit-Bit (`k = 1`) and byte-aligned `NodePR`/`NodeP` sits the **Level- and Path-Compressed Trie (LPC-Trie)** (Nilsson & Karlsson 1999; Linux `fib_trie`), which uses non-byte-aligned bit-level path compression and dynamic direct-indexed `2^k` strides (`k ∈ 1..8`, doubling `k -> k + 1` at ≥ 50% fill, with zero `POPCNT` and zero SWAR). We formally verified byte-contained stride doubling (`lookup_doubleStride`, 6/6 Lake jobs, 0 `sorry`s) in [`formal/lpctrie/LpcTrie/Model.lean`](../../formal/lpctrie/LpcTrie/Model.lean) and benchmarked both:
+- **Standalone [`LpcBurstTrieMap.java`](../../src/main/java/io/github/maps/impl/art/LpcBurstTrieMap.java) (`LPC_BURST`)**: Pure non-byte-aligned LPC-Trie over `NodeWH` (`B = 64`).
+- **Hybrid [`LpcBurstArtMap.java`](../../src/main/java/io/github/maps/impl/art/LpcBurstArtMap.java) (`LPC_VW_T12`)**: PopART `Node8`/`NodeP` on top + `KIND_LPC` virtual Wormholes at bottom (`T = 12, E = 32`).
+
+| Dataset | Memory (B/ent): `LPC_BURST` / `LPC_VW_T12` / `NodePR` | `getHit` (ns): `LPC_BURST` / `LPC_VW_T12` / `NodePR` | `getMiss` (ns): `LPC_BURST` / `LPC_VW_T12` / `NodePR` | `iterate` (ms): `LPC_BURST` / `LPC_VW_T12` / `NodePR` |
+| :--- | :---: | :---: | :---: | :---: |
+| **UUID** | 67.72 / **67.38** / 67.97 | 314.7 / 281.0 / **223.3** | 220.3 / 183.8 / **141.3** | 2.83 / 3.18 / **2.82** |
+| **URL** | **50.20** / 50.29 / 50.82 | 449.0 / **397.4** / 428.0 | 414.0 / **340.7** / 358.9 | **4.51** / 4.77 / 4.62 |
+| **INTEGER** | **36.62** / 37.16 / 37.51 | **214.7** / 217.9 / 248.1 | 172.7 / **167.7** / 174.4 | 2.18 / **2.11** / 2.34 |
+| **DENSE_ASCII94** | 50.97 / **50.63** / 52.00 | 213.1 / 180.7 / **168.5** | 140.0 / 129.1 / **105.1** | 2.52 / 2.55 / **2.50** |
+| **ZIPF_TEXT** | 65.83 / 65.79 / **64.24** | **321.0** / 342.2 / 326.0 | 249.3 / 226.9 / **225.0** | **3.66** / 5.03 / 4.68 |
+
+**Architectural Insight:**
+- **Contiguous power-of-two bit alphabets (`INTEGER`, `URL`)**: On `INTEGER` (`0x30..0x39`), 211/241 LPC nodes auto-converge to `k = 4` (16-slot nibble stride) after skipping the constant `0011` nibble, beating `NodePR` by **-30 to -33 ns** (`214.7 / 217.9` vs `248.1 ns`). `LPC_VW_T12` also achieves the fastest `URL` lookups of any tested variant (**`397.4 ns` hit / `340.7 ns` miss**).
+- **Disjoint or skewed alphabets (`UUID`, `DENSE_ASCII94`, `ZIPF_TEXT`)**: Hex UUIDs (`0x30..0x39` ∪ `0x61..0x66`) and `DENSE_ASCII94` (`0x21..0x7E`) straddle high-bit gaps where LPC's 50% fill rule refuses to double, forcing 2 hops per byte (`k = 1` + `k = 3`/`k = 4`), and skewed `ZIPF_TEXT` drops leaf fill to `40.1%`. `NodePR` avoids both via 1-hop `POPCNT` and arbitrary byte medians.
+
 ---
 
 ## 5. Key Takeaways
