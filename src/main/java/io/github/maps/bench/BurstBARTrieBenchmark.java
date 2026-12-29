@@ -11,6 +11,9 @@ import io.github.maps.impl.art.LpcBurstTrieMap;
 import io.github.maps.impl.art.PopcntBurstArtMap;
 import io.github.maps.impl.art.PopcntBurstArtMap.TierMode;
 import io.github.maps.impl.art.StringArenaArtMap;
+import io.github.maps.impl.hot.ArenaHotMap;
+import io.github.maps.impl.hot.BurstHotMap;
+import io.github.maps.impl.hot.HotMap;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -53,6 +56,9 @@ public class BurstBARTrieBenchmark {
         CRITBIT_T12,
         LPC_VW_T12,
         LPC_BURST,
+        HOT_CLASSIC,
+        ARENA_HOT,
+        BURST_HOT,
         BITMAP_BTREE_64,
         SWAR8_VARP_DYN,
         SWAR8_VARP_COMPACT
@@ -175,6 +181,9 @@ public class BurstBARTrieBenchmark {
         CritBitBurstArtMap<Integer> cbit;
         LpcBurstArtMap<Integer> lpcVw;
         LpcBurstTrieMap<Integer> lpc;
+        HotMap<String, Integer> hotClassic;
+        ArenaHotMap<Integer> arenaHot;
+        BurstHotMap<Integer> burstHot;
         BitmapBTreeMap<Integer> bbt;
         PopcntBurstArtMap<Integer> swar;
 
@@ -215,6 +224,18 @@ public class BurstBARTrieBenchmark {
                     lpc = new LpcBurstTrieMap<>(64);
                     for (int i = 0; i < ld.keys().length; i++) lpc.putBytes(ld.byteKeys()[i], ld.vals()[i]);
                 }
+                case HOT_CLASSIC -> {
+                    hotClassic = HotMap.forStrings();
+                    for (int i = 0; i < ld.keys().length; i++) hotClassic.put(ld.keys()[i], ld.vals()[i]);
+                }
+                case ARENA_HOT -> {
+                    arenaHot = new ArenaHotMap<>();
+                    for (int i = 0; i < ld.keys().length; i++) arenaHot.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                }
+                case BURST_HOT -> {
+                    burstHot = new BurstHotMap<>(64);
+                    for (int i = 0; i < ld.keys().length; i++) burstHot.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                }
                 case BITMAP_BTREE_64 -> {
                     bbt = new BitmapBTreeMap<>(64);
                     for (int i = 0; i < ld.keys().length; i++) bbt.putBytes(ld.byteKeys()[i], ld.vals()[i]);
@@ -239,6 +260,9 @@ public class BurstBARTrieBenchmark {
             case CRITBIT_T12 -> s.cbit.get(k);
             case LPC_VW_T12 -> s.lpcVw.get(k);
             case LPC_BURST -> s.lpc.get(k);
+            case HOT_CLASSIC -> s.hotClassic.get(k);
+            case ARENA_HOT -> s.arenaHot.get(k);
+            case BURST_HOT -> s.burstHot.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
         };
@@ -252,6 +276,9 @@ public class BurstBARTrieBenchmark {
             case CRITBIT_T12 -> s.cbit.get(k);
             case LPC_VW_T12 -> s.lpcVw.get(k);
             case LPC_BURST -> s.lpc.get(k);
+            case HOT_CLASSIC -> s.hotClassic.get(k);
+            case ARENA_HOT -> s.arenaHot.get(k);
+            case BURST_HOT -> s.burstHot.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
         };
@@ -266,6 +293,9 @@ public class BurstBARTrieBenchmark {
             case CRITBIT_T12 -> s.cbit.rangeScan((k, v) -> sum[0] += k.length + v);
             case LPC_VW_T12 -> s.lpcVw.rangeScan((k, v) -> sum[0] += k.length + v);
             case LPC_BURST -> s.lpc.rangeScan((k, v) -> sum[0] += k.length + v);
+            case HOT_CLASSIC -> s.hotClassic.forEach((k, v) -> sum[0] += k.length() + v);
+            case ARENA_HOT -> s.arenaHot.rangeScan((k, v) -> sum[0] += k.length + v);
+            case BURST_HOT -> s.burstHot.rangeScan((k, v) -> sum[0] += k.length + v);
             case BITMAP_BTREE_64 -> s.bbt.rangeScan(null, (k, v) -> sum[0] += k.length + v);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.forEach((k, v) -> sum[0] += k.length() + v);
         }
@@ -322,6 +352,29 @@ public class BurstBARTrieBenchmark {
                     "LPC_BURST", (double) glLpc.totalSize() / n, glLpc.totalCount(),
                     slpc.lpcNodes(), slpc.whLeaves(), slpc.doubles(), slpc.avgLeafFillPct(),
                     Arrays.toString(Arrays.copyOfRange(slpc.strideHist(), 1, 9)));
+
+            HotMap<String, Integer> hc = HotMap.forStrings();
+            for (int i = 0; i < n; i++) hc.put(ld.keys()[i], ld.vals()[i]);
+            GraphLayout glHc = GraphLayout.parseInstance(hc);
+            System.out.printf("  %-20s : %6.2f B/ent | %6d objs%n",
+                    "HOT_CLASSIC", (double) glHc.totalSize() / n, glHc.totalCount());
+
+            ArenaHotMap<Integer> ah = new ArenaHotMap<>();
+            for (int i = 0; i < n; i++) ah.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+            ArenaHotMap.Stats sah = ah.stats();
+            GraphLayout glAh = GraphLayout.parseInstance(ah);
+            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | S=%d M=%d L=%d depth=%d%n",
+                    "ARENA_HOT", (double) glAh.totalSize() / n, glAh.totalCount(),
+                    sah.singleNodes(), sah.multiNodes(), sah.leaves(), sah.maxDepth());
+
+            BurstHotMap<Integer> bh = new BurstHotMap<>(64);
+            for (int i = 0; i < n; i++) bh.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+            BurstHotMap.Stats sbh = bh.stats();
+            GraphLayout glBh = GraphLayout.parseInstance(bh);
+            System.out.printf("  %-20s : %6.2f B/ent | %6d objs | S=%d M=%d WH=%d depth=%d fill=%.1f%%%n",
+                    "BURST_HOT", (double) glBh.totalSize() / n, glBh.totalCount(),
+                    sbh.singleNodes(), sbh.multiNodes(), sbh.whLeaves(), sbh.maxDepth(),
+                    100.0 * sbh.avgLeafFill() / 64.0);
 
             BitmapBTreeMap<Integer> bbt64 = new BitmapBTreeMap<>(64);
             for (int i = 0; i < n; i++) bbt64.putBytes(ld.byteKeys()[i], ld.vals()[i]);
