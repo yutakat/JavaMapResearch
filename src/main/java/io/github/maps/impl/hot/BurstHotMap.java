@@ -1,5 +1,9 @@
 package io.github.maps.impl.hot;
 
+import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.ShortVector;
+import jdk.incubator.vector.VectorSpecies;
+
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -38,6 +42,11 @@ public final class BurstHotMap<V> {
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
     private static final VarHandle LONG_LE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle LONG_BE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+
+    private static final VectorSpecies<Byte> BYTE_256 = ByteVector.SPECIES_256;
+    private static final VectorSpecies<Short> SHORT_256 = ShortVector.SPECIES_256;
 
     private static final long SWAR_ONES = 0x0101_0101_0101_0101L;
     private static final long SWAR_HIGH = 0x8080_8080_8080_8080L;
@@ -168,6 +177,7 @@ public final class BurstHotMap<V> {
     public record Stats(int size, int singleNodes, int multiNodes, int whLeaves, int maxDepth, double avgLeafFill) {}
 
     private final int leafCap;
+    private final boolean useAvx2;
     private byte[][] nodeChunks = new byte[8][];
     private int nodeChunkCount = 0;
     private int nextWord = 1;
@@ -185,11 +195,14 @@ public final class BurstHotMap<V> {
     private int splitLeftRef;
     private int splitRightRef;
 
-    public BurstHotMap() { this(DEFAULT_LEAF_CAP); }
+    public BurstHotMap() { this(DEFAULT_LEAF_CAP, false); }
 
-    public BurstHotMap(int leafCap) {
+    public BurstHotMap(int leafCap) { this(leafCap, false); }
+
+    public BurstHotMap(int leafCap, boolean useAvx2) {
         if (leafCap < 2 || leafCap > 256) throw new IllegalArgumentException("leafCap: " + leafCap);
         this.leafCap = leafCap;
+        this.useAvx2 = useAvx2;
         allocNodeChunk();
     }
 
@@ -272,14 +285,7 @@ public final class BurstHotMap<V> {
     private static long loadBE64Bytes(byte[] key, int baseByte) {
         int rem = key.length - baseByte;
         if (rem >= 8) {
-            return ((key[baseByte] & 0xFFL) << 56)
-                    | ((key[baseByte + 1] & 0xFFL) << 48)
-                    | ((key[baseByte + 2] & 0xFFL) << 40)
-                    | ((key[baseByte + 3] & 0xFFL) << 32)
-                    | ((key[baseByte + 4] & 0xFFL) << 24)
-                    | ((key[baseByte + 5] & 0xFFL) << 16)
-                    | ((key[baseByte + 6] & 0xFFL) << 8)
-                    | (key[baseByte + 7] & 0xFFL);
+            return (long) LONG_BE.get(key, baseByte);
         }
         long w = 0L;
         for (int i = 0; i < rem; i++) w |= (key[baseByte + i] & 0xFFL) << (56 - (i << 3));
@@ -303,7 +309,44 @@ public final class BurstHotMap<V> {
         return w;
     }
 
-    // ==================== Arena SWAR SPK Search ====================
+    // ==================== Arena SWAR & AVX2 Vector SPK Search ====================
+
+    private int searchSpk(byte[] slab, int spkOff, int cnt, int spkW, int dense) {
+        if (useAvx2) {
+            return switch (spkW) {
+                case SPK_8 -> searchSpk8Avx2(slab, spkOff, cnt, dense);
+                case SPK_16 -> searchSpk16Avx2(slab, spkOff, cnt, dense);
+                default -> searchSpk32Arena(slab, spkOff, cnt, dense);
+            };
+        }
+        return searchSpkArena(slab, spkOff, cnt, spkW, dense);
+    }
+
+    private static int searchSpk8Avx2(byte[] slab, int spkOff, int cnt, int dense) {
+        if (spkOff + 32 > slab.length) return searchSpk8Arena(slab, spkOff, cnt, dense);
+        ByteVector v = ByteVector.fromArray(BYTE_256, slab, spkOff);
+        long mask = v.and((byte) (~dense)).eq((byte) 0).toLong();
+        long valid = (cnt == 32) ? 0xFFFF_FFFFL : ((1L << cnt) - 1L);
+        long matched = mask & valid;
+        return matched != 0L ? (63 - Long.numberOfLeadingZeros(matched)) : 0;
+    }
+
+    private static int searchSpk16Avx2(byte[] slab, int spkOff, int cnt, int dense) {
+        if (spkOff + 64 > slab.length) return searchSpk16Arena(slab, spkOff, cnt, dense);
+        short notD = (short) (~dense);
+        if (cnt > 16) {
+            ShortVector hi = ByteVector.fromArray(BYTE_256, slab, spkOff + 32).reinterpretAsShorts();
+            long hiMask = hi.and(notD).eq((short) 0).toLong();
+            long hiValid = (cnt == 32) ? 0xFFFFL : ((1L << (cnt - 16)) - 1L);
+            long matched = hiMask & hiValid;
+            if (matched != 0L) return 16 + (63 - Long.numberOfLeadingZeros(matched));
+        }
+        ShortVector lo = ByteVector.fromArray(BYTE_256, slab, spkOff).reinterpretAsShorts();
+        long loMask = lo.and(notD).eq((short) 0).toLong();
+        long loValid = (cnt >= 16) ? 0xFFFFL : ((1L << cnt) - 1L);
+        long matched = loMask & loValid;
+        return matched != 0L ? (63 - Long.numberOfLeadingZeros(matched)) : 0;
+    }
 
     private static int searchSpkArena(byte[] slab, int spkOff, int cnt, int spkW, int dense) {
         return switch (spkW) {
@@ -401,7 +444,7 @@ public final class BurstHotMap<V> {
                 dense = extractMultiBytes(slab, base, meta, numBytes, key);
                 spkOff = base + MULTI_BOFF_OFF + (numBytes << 2) + ceil4(numBytes);
             }
-            int idx = searchSpkArena(slab, spkOff, cnt, spkW, dense);
+            int idx = searchSpk(slab, spkOff, cnt, spkW, dense);
             int childrenOff = spkOff + (spkWordsFor(cnt, spkW) << 3);
             ref = (int) INT_LE.get(slab, childrenOff + (idx << 2));
         }
@@ -442,7 +485,7 @@ public final class BurstHotMap<V> {
                 dense = extractMultiAscii(slab, base, meta, numBytes, key, keyLen);
                 spkOff = base + MULTI_BOFF_OFF + (numBytes << 2) + ceil4(numBytes);
             }
-            int idx = searchSpkArena(slab, spkOff, cnt, spkW, dense);
+            int idx = searchSpk(slab, spkOff, cnt, spkW, dense);
             int childrenOff = spkOff + (spkWordsFor(cnt, spkW) << 3);
             ref = (int) INT_LE.get(slab, childrenOff + (idx << 2));
         }

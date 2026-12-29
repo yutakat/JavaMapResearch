@@ -86,4 +86,26 @@ class BurstHotMapTest {
             assertTrue(st.maxDepth() <= 4, "Expected shallow HOT tree on " + kt + ", got depth " + st.maxDepth());
         }
     }
+
+    @Test
+    void avx2Equivalence() {
+        for (KeyType kt : new KeyType[]{KeyType.UUID, KeyType.URL, KeyType.ZIPF_TEXT}) {
+            Dataset ds = Dataset.generate(kt, 16_384);
+            BurstHotMap<Integer> map = new BurstHotMap<>(64, true);
+            TreeMap<String, Integer> ref = new TreeMap<>();
+            for (int i = 0; i < ds.presentKeys.length; i++) {
+                String k = (String) ds.presentKeys[i];
+                Integer val = (Integer) ds.values[i];
+                assertEquals(ref.put(k, val), map.put(k, val));
+            }
+            for (int i = 0; i < 1024; i++) {
+                String hit = (String) ds.hitProbeKeys[i];
+                assertEquals(ref.get(hit), map.get(hit), "AVX2 hit mismatch on " + kt);
+                assertEquals(ref.get(hit), map.getBytes(hit.getBytes(StandardCharsets.UTF_8)), "AVX2 bytes hit mismatch on " + kt);
+                String miss = (String) ds.lateMissProbeKeys[i];
+                assertEquals(ref.get(miss), map.get(miss), "AVX2 miss mismatch on " + kt);
+                assertEquals(ref.get(miss), map.getBytes(miss.getBytes(StandardCharsets.UTF_8)), "AVX2 bytes miss mismatch on " + kt);
+            }
+        }
+    }
 }

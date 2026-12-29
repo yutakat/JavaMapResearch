@@ -59,6 +59,7 @@ public class BurstBARTrieBenchmark {
         HOT_CLASSIC,
         ARENA_HOT,
         BURST_HOT,
+        BURST_HOT_AVX2,
         BITMAP_BTREE_64,
         SWAR8_VARP_DYN,
         SWAR8_VARP_COMPACT
@@ -189,14 +190,18 @@ public class BurstBARTrieBenchmark {
 
         String[] hits;
         String[] misses;
+        byte[][] hitBytes;
+        byte[][] missBytes;
         int probeMask;
-        int c0, c1;
+        int c0, c1, c2, c3;
 
         @Setup(Level.Trial)
         public void setup() {
             LoadedData ld = LoadedData.load(dataset, size);
             this.hits = ld.hits();
             this.misses = ld.misses();
+            this.hitBytes = LoadedData.toBytes(ld.hits());
+            this.missBytes = LoadedData.toBytes(ld.misses());
             this.probeMask = ld.probeMask();
 
             switch (subject) {
@@ -233,7 +238,11 @@ public class BurstBARTrieBenchmark {
                     for (int i = 0; i < ld.keys().length; i++) arenaHot.putBytes(ld.byteKeys()[i], ld.vals()[i]);
                 }
                 case BURST_HOT -> {
-                    burstHot = new BurstHotMap<>(64);
+                    burstHot = new BurstHotMap<>(64, false);
+                    for (int i = 0; i < ld.keys().length; i++) burstHot.putBytes(ld.byteKeys()[i], ld.vals()[i]);
+                }
+                case BURST_HOT_AVX2 -> {
+                    burstHot = new BurstHotMap<>(64, true);
                     for (int i = 0; i < ld.keys().length; i++) burstHot.putBytes(ld.byteKeys()[i], ld.vals()[i]);
                 }
                 case BITMAP_BTREE_64 -> {
@@ -262,7 +271,7 @@ public class BurstBARTrieBenchmark {
             case LPC_BURST -> s.lpc.get(k);
             case HOT_CLASSIC -> s.hotClassic.get(k);
             case ARENA_HOT -> s.arenaHot.get(k);
-            case BURST_HOT -> s.burstHot.get(k);
+            case BURST_HOT, BURST_HOT_AVX2 -> s.burstHot.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
         };
@@ -278,9 +287,39 @@ public class BurstBARTrieBenchmark {
             case LPC_BURST -> s.lpc.get(k);
             case HOT_CLASSIC -> s.hotClassic.get(k);
             case ARENA_HOT -> s.arenaHot.get(k);
-            case BURST_HOT -> s.burstHot.get(k);
+            case BURST_HOT, BURST_HOT_AVX2 -> s.burstHot.get(k);
             case BITMAP_BTREE_64 -> s.bbt.get(k);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.get(k);
+        };
+    }
+
+    @Benchmark
+    public Integer getHitBytes(BenchState s) {
+        byte[] k = s.hitBytes[s.c2++ & s.probeMask];
+        return switch (s.subject) {
+            case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.getBytes(k);
+            case CRITBIT_T12 -> s.cbit.getBytes(k);
+            case LPC_VW_T12 -> s.lpcVw.getBytes(k);
+            case LPC_BURST -> s.lpc.getBytes(k);
+            case ARENA_HOT -> s.arenaHot.getBytes(k);
+            case BURST_HOT, BURST_HOT_AVX2 -> s.burstHot.getBytes(k);
+            case BITMAP_BTREE_64 -> s.bbt.getBytes(k);
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
+    @Benchmark
+    public Integer getMissBytes(BenchState s) {
+        byte[] k = s.missBytes[s.c3++ & s.probeMask];
+        return switch (s.subject) {
+            case BURST_BARTRIE_T8, BURST_BARTRIE_T12, BURST_BARTRIE_T16 -> s.bbar.getBytes(k);
+            case CRITBIT_T12 -> s.cbit.getBytes(k);
+            case LPC_VW_T12 -> s.lpcVw.getBytes(k);
+            case LPC_BURST -> s.lpc.getBytes(k);
+            case ARENA_HOT -> s.arenaHot.getBytes(k);
+            case BURST_HOT, BURST_HOT_AVX2 -> s.burstHot.getBytes(k);
+            case BITMAP_BTREE_64 -> s.bbt.getBytes(k);
+            default -> throw new UnsupportedOperationException();
         };
     }
 
@@ -295,7 +334,7 @@ public class BurstBARTrieBenchmark {
             case LPC_BURST -> s.lpc.rangeScan((k, v) -> sum[0] += k.length + v);
             case HOT_CLASSIC -> s.hotClassic.forEach((k, v) -> sum[0] += k.length() + v);
             case ARENA_HOT -> s.arenaHot.rangeScan((k, v) -> sum[0] += k.length + v);
-            case BURST_HOT -> s.burstHot.rangeScan((k, v) -> sum[0] += k.length + v);
+            case BURST_HOT, BURST_HOT_AVX2 -> s.burstHot.rangeScan((k, v) -> sum[0] += k.length + v);
             case BITMAP_BTREE_64 -> s.bbt.rangeScan(null, (k, v) -> sum[0] += k.length + v);
             case SWAR8_VARP_DYN, SWAR8_VARP_COMPACT -> s.swar.forEach((k, v) -> sum[0] += k.length() + v);
         }
