@@ -61,8 +61,9 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
 
     private static final int N8_KEYS_OFF   = 4;
     private static final int N8_PREFIX_OFF = 12;
-    private static final int NP_BM_OFF     = 4;
-    private static final int NP_PREFIX_OFF = 36;
+    private static final int NP_PCNT_OFF   = 4;
+    private static final int NP_BM_OFF     = 8;
+    private static final int NP_PREFIX_OFF = 40;
     private static final int WH_PREFIX_OFF = 8;
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -356,6 +357,10 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
                     default -> w3 |= (1L << b);
                 }
             }
+            int c0 = Long.bitCount(w0);
+            int c1 = c0 + Long.bitCount(w1);
+            int c2 = c1 + Long.bitCount(w2);
+            INT_LE.set(nodeBuf, base + NP_PCNT_OFF, (c0 << 8) | (c1 << 16) | (c2 << 24));
             LONG_LE.set(nodeBuf, base + NP_BM_OFF, w0);
             LONG_LE.set(nodeBuf, base + NP_BM_OFF + 8, w1);
             LONG_LE.set(nodeBuf, base + NP_BM_OFF + 16, w2);
@@ -452,7 +457,8 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
                 long w = (long) LONG_LE.get(na, bmOff + (wi << 3));
                 long bit = 1L << b;
                 if ((w & bit) == 0L) return null;
-                int idx = popcntBefore(na, bmOff, wi) + Long.bitCount(w & (bit - 1L));
+                int pcnt = (int) INT_LE.get(na, base + NP_PCNT_OFF);
+                int idx = ((pcnt >>> (wi << 3)) & 0xFF) + Long.bitCount(w & (bit - 1L));
                 depth++;
                 ref = (int) INT_LE.get(na, chOff + (idx << 2));
             }
@@ -565,7 +571,8 @@ public final class ImmutableBurstArtMap<V> extends AbstractMap<String, V> {
                 long w = (long) LONG_LE.get(na, bmOff + (wi << 3));
                 long bit = 1L << b;
                 if ((w & bit) == 0L) return null;
-                int idx = popcntBefore(na, bmOff, wi) + Long.bitCount(w & (bit - 1L));
+                int pcnt = (int) INT_LE.get(na, base + NP_PCNT_OFF);
+                int idx = ((pcnt >>> (wi << 3)) & 0xFF) + Long.bitCount(w & (bit - 1L));
                 depth++;
                 ref = (int) INT_LE.get(na, chOff + (idx << 2));
             }

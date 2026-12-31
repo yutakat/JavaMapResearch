@@ -1,5 +1,8 @@
 package io.github.maps.impl.art;
 
+import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.VectorSpecies;
+
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -42,6 +45,7 @@ public final class BurstBARTrieMap<V> {
 
     private static final long SWAR_ONES = 0x0101_0101_0101_0101L;
     private static final long SWAR_HIGH = 0x8080_8080_8080_8080L;
+    private static final VectorSpecies<Byte> BYTE_256 = ByteVector.SPECIES_256;
 
     // 32-bit NodeRef encoding: [3-bit tag | 29-bit id]; REF_EMPTY == 0
     private static final int TAG_SHIFT = 29;
@@ -60,13 +64,14 @@ public final class BurstBARTrieMap<V> {
     private static final int CHUNK_BYTES = CHUNK_WORDS << 2;
 
     // Layouts:
-    // KIND_NODE8 : [0..3] hdr | [4..11] long keys (sorted bytes 0..count-1) | [12..] ceil4(pLen) | count*4B children | opt 4B termId
-    // KIND_NODEP : [0..3] hdr | [4..35] 256-bit exact bitmap                | [36..] ceil4(pLen) | count*4B children | opt 4B termId
-    // KIND_NODEPR: [0..3] hdr | [4..35] 256-bit range bitmap (bit 0 == 1)   | [36..] ceil4(pLen) | count*4B children | opt 4B termId
+    // KIND_NODE8 : [0..3] hdr | [4..11] long keys (sorted bytes 0..count-1)         | [12..] ceil4(pLen) | count*4B children | opt 4B termId
+    // KIND_NODEP : [0..3] hdr | [4..7] pcnt (4x8b prefix popcounts) | [8..39] bm    | [40..] ceil4(pLen) | count*4B children | opt 4B termId
+    // KIND_NODEPR: [0..3] hdr | [4..7] pcnt (4x8b prefix popcounts) | [8..39] bm    | [40..] ceil4(pLen) | count*4B children | opt 4B termId
     private static final int N8_KEYS_OFF   = 4;
     private static final int N8_PREFIX_OFF = 12;
-    private static final int BM_OFF        = 4;
-    private static final int BM_PREFIX_OFF = 36;
+    private static final int BM_PCNT_OFF   = 4;
+    private static final int BM_OFF        = 8;
+    private static final int BM_PREFIX_OFF = 40;
 
     // Packed (off << 13) | len inside NodeWH
     private static final int WH_LEN_BITS = 13;
@@ -91,22 +96,25 @@ public final class BurstBARTrieMap<V> {
             this.buf = new byte[arenaBase(c) + Math.max(0, initArenaCap)];
         }
 
-        static int tagsBytes(int cap) { return (cap + 7) & ~7; }
+        static int tagsSpan(int cap) { return (cap + 7) & ~7; }
+        static int tagsBytes(int cap) { return tagsSpan(cap) << 1; } // dual-tag: tags1[span] + tags2[span]
         static int arenaBase(int cap) { return tagsBytes(cap) + (cap << 2); }
         boolean isSorted() { return (meta & WH_FLAG_SORTED) != 0; }
         void setSorted(boolean s) { if (s) meta |= WH_FLAG_SORTED; else meta &= ~WH_FLAG_SORTED; }
 
-        void appendEntry(byte tag, byte[] src, int off, int len, Object value, int maxCap) {
+        void appendEntry(int dualTag, byte[] src, int off, int len, Object value, int maxCap) {
             ensureSpace(count + 1, len, maxCap);
             int slot = count;
-            int offBase = tagsBytes(cap);
+            int span = tagsSpan(cap);
+            int offBase = span << 1;
             int aBase = offBase + (cap << 2);
             int dstOff = arenaPos;
             if (len > 0) {
                 System.arraycopy(src, off, buf, aBase + dstOff, len);
                 arenaPos = dstOff + len;
             }
-            buf[slot] = tag;
+            buf[slot] = (byte) dualTag;
+            buf[span + slot] = (byte) (dualTag >>> 8);
             INT_LE.set(buf, offBase + (slot << 2), (dstOff << WH_LEN_BITS) | len);
             vals[slot] = value;
             count = slot + 1;
@@ -115,7 +123,8 @@ public final class BurstBARTrieMap<V> {
 
         void ensureSpace(int needSlots, int needBytes, int maxCap) {
             int curCap = cap;
-            int curOffBase = tagsBytes(curCap);
+            int curSpan = tagsSpan(curCap);
+            int curOffBase = curSpan << 1;
             int curABase = curOffBase + (curCap << 2);
             int curArenaCap = buf.length - curABase;
             boolean growSlots = needSlots > curCap;
@@ -127,10 +136,12 @@ public final class BurstBARTrieMap<V> {
                     ? Math.min(WH_MAX_OFF, Math.max(arenaPos + needBytes, curArenaCap + Math.max(24, curArenaCap >>> 2)))
                     : Math.max(curArenaCap, arenaPos);
             if (growSlots) vals = Arrays.copyOf(vals, newCap);
-            int newOffBase = tagsBytes(newCap);
+            int newSpan = tagsSpan(newCap);
+            int newOffBase = newSpan << 1;
             int newABase = newOffBase + (newCap << 2);
             byte[] nb = new byte[newABase + newArenaCap];
             System.arraycopy(buf, 0, nb, 0, count);
+            System.arraycopy(buf, curSpan, nb, newSpan, count);
             System.arraycopy(buf, curOffBase, nb, newOffBase, count << 2);
             if (arenaPos > 0) System.arraycopy(buf, curABase, nb, newABase, arenaPos);
             this.cap = newCap;
@@ -143,12 +154,14 @@ public final class BurstBARTrieMap<V> {
                 return;
             }
             int n = count;
-            int offBase = tagsBytes(cap);
+            int span = tagsSpan(cap);
+            int offBase = span << 1;
             int aBase = offBase + (cap << 2);
             byte[] b = this.buf;
             Object[] v = this.vals;
             for (int i = 1; i < n; i++) {
-                byte tagI = b[i];
+                byte tag1I = b[i];
+                byte tag2I = b[span + i];
                 int olI = (int) INT_LE.get(b, offBase + (i << 2));
                 int posI = aBase + (olI >>> WH_LEN_BITS);
                 int lenI = olI & WH_LEN_MASK;
@@ -160,11 +173,13 @@ public final class BurstBARTrieMap<V> {
                     int lenJ = olJ & WH_LEN_MASK;
                     if (Arrays.compareUnsigned(b, posJ, posJ + lenJ, b, posI, posI + lenI) <= 0) break;
                     b[j + 1] = b[j];
+                    b[span + j + 1] = b[span + j];
                     INT_LE.set(b, offBase + ((j + 1) << 2), olJ);
                     v[j + 1] = v[j];
                     j--;
                 }
-                b[j + 1] = tagI;
+                b[j + 1] = tag1I;
+                b[span + j + 1] = tag2I;
                 INT_LE.set(b, offBase + ((j + 1) << 2), olI);
                 v[j + 1] = valI;
             }
@@ -303,7 +318,8 @@ public final class BurstBARTrieMap<V> {
                 long w = (long) LONG_LE.get(slab, bmOff + (wordIdx << 3));
                 long bit = 1L << b;
                 if ((w & bit) == 0L) return null;
-                int idx = popcntBefore(slab, bmOff, wordIdx) + Long.bitCount(w & (bit - 1L));
+                int pcnt = (int) INT_LE.get(slab, base + BM_PCNT_OFF);
+                int idx = ((pcnt >>> (wordIdx << 3)) & 0xFF) + Long.bitCount(w & (bit - 1L));
                 depth++;
                 ref = (int) INT_LE.get(slab, chOff + (idx << 2));
             } else { // KIND_NODEPR (virtual Wormhole: does NOT consume branch byte)
@@ -325,7 +341,7 @@ public final class BurstBARTrieMap<V> {
                 int bmOff = base + BM_OFF;
                 long w = (long) LONG_LE.get(slab, bmOff + (wordIdx << 3));
                 long mask = (bitIdx == 63) ? -1L : ((1L << (bitIdx + 1)) - 1L);
-                int idx = popcntBefore(slab, bmOff, wordIdx) + Long.bitCount(w & mask) - 1;
+                int idx = ((((int) INT_LE.get(slab, base + BM_PCNT_OFF)) >>> (wordIdx << 3)) & 0xFF) + Long.bitCount(w & mask) - 1;
                 ref = (int) INT_LE.get(slab, chOff + (idx << 2));
             }
         }
@@ -394,7 +410,8 @@ public final class BurstBARTrieMap<V> {
                 long w = (long) LONG_LE.get(slab, bmOff + (wordIdx << 3));
                 long bit = 1L << b;
                 if ((w & bit) == 0L) return null;
-                int idx = popcntBefore(slab, bmOff, wordIdx) + Long.bitCount(w & (bit - 1L));
+                int pcnt = (int) INT_LE.get(slab, base + BM_PCNT_OFF);
+                int idx = ((pcnt >>> (wordIdx << 3)) & 0xFF) + Long.bitCount(w & (bit - 1L));
                 depth++;
                 ref = (int) INT_LE.get(slab, chOff + (idx << 2));
             } else { // KIND_NODEPR
@@ -418,7 +435,7 @@ public final class BurstBARTrieMap<V> {
                 int bmOff = base + BM_OFF;
                 long w = (long) LONG_LE.get(slab, bmOff + (wordIdx << 3));
                 long mask = (bitIdx == 63) ? -1L : ((1L << (bitIdx + 1)) - 1L);
-                int idx = popcntBefore(slab, bmOff, wordIdx) + Long.bitCount(w & mask) - 1;
+                int idx = ((((int) INT_LE.get(slab, base + BM_PCNT_OFF)) >>> (wordIdx << 3)) & 0xFF) + Long.bitCount(w & mask) - 1;
                 ref = (int) INT_LE.get(slab, chOff + (idx << 2));
             }
         }
@@ -473,7 +490,7 @@ public final class BurstBARTrieMap<V> {
         if (tag == KIND_NODEWH) {
             NodeWH wh = whNodes[id];
             int rem = key.length - depth;
-            byte kt = tagOfBytes(key, depth, rem);
+            int kt = tagOfBytes(key, depth, rem);
             int slot = findSlotInWhBytes(wh, kt, key, depth, rem);
             if (slot >= 0) {
                 oldValue = wh.vals[slot];
@@ -538,7 +555,7 @@ public final class BurstBARTrieMap<V> {
                 int bmOff = base + BM_OFF;
                 long w = (long) LONG_LE.get(slab, bmOff + (wi << 3));
                 long bit = 1L << b;
-                idx = ((w & bit) == 0L) ? -1 : (popcntBefore(slab, bmOff, wi) + Long.bitCount(w & (bit - 1L)));
+                idx = ((w & bit) == 0L) ? -1 : (((((int) INT_LE.get(slab, base + BM_PCNT_OFF)) >>> (wi << 3)) & 0xFF) + Long.bitCount(w & (bit - 1L)));
             }
             if (idx < 0) {
                 // Missing exact child b -> allocate single-entry NodeWH (suffix starts at depth + 1) and insert into Node8/NodeP
@@ -563,7 +580,7 @@ public final class BurstBARTrieMap<V> {
         int bmOff = base + BM_OFF;
         long w = (long) LONG_LE.get(slab, bmOff + (wordIdx << 3));
         long mask = (bitIdx == 63) ? -1L : ((1L << (bitIdx + 1)) - 1L);
-        int idx = popcntBefore(slab, bmOff, wordIdx) + Long.bitCount(w & mask) - 1;
+        int idx = ((((int) INT_LE.get(slab, base + BM_PCNT_OFF)) >>> (wordIdx << 3)) & 0xFF) + Long.bitCount(w & mask) - 1;
         int childRef = (int) INT_LE.get(slab, childrenOff + (idx << 2));
 
         if (childRef == REF_EMPTY) {
@@ -578,7 +595,7 @@ public final class BurstBARTrieMap<V> {
             int whId = childRef & ID_MASK;
             NodeWH wh = whNodes[whId];
             int rem = key.length - depth;
-            byte kt = tagOfBytes(key, depth, rem);
+            int kt = tagOfBytes(key, depth, rem);
             int slot = findSlotInWhBytes(wh, kt, key, depth, rem);
             if (slot >= 0) {
                 oldValue = wh.vals[slot];
@@ -1391,7 +1408,7 @@ public final class BurstBARTrieMap<V> {
             int bmOff = base + BM_OFF;
             long w = (long) LONG_LE.get(slab, bmOff + (wordIdx << 3));
             long mask = (bitIdx == 63) ? -1L : ((1L << (bitIdx + 1)) - 1L);
-            startSlot = popcntBefore(slab, bmOff, wordIdx) + Long.bitCount(w & mask) - 1;
+            startSlot = ((((int) INT_LE.get(slab, base + BM_PCNT_OFF)) >>> (wordIdx << 3)) & 0xFF) + Long.bitCount(w & mask) - 1;
         }
         for (int i = startSlot; i < count && emitted[0] < limit; i++) {
             int ch = (int) INT_LE.get(slab, childrenOff + (i << 2));
@@ -1599,6 +1616,10 @@ public final class BurstBARTrieMap<V> {
 
         int hdr = kind | (count << 3) | (pLen << 12) | (hasTerm ? (1 << 20) : 0);
         INT_LE.set(slab, base, hdr);
+        int c0 = Long.bitCount(bm[0]);
+        int c1 = c0 + Long.bitCount(bm[1]);
+        int c2 = c1 + Long.bitCount(bm[2]);
+        INT_LE.set(slab, base + BM_PCNT_OFF, (c0 << 8) | (c1 << 16) | (c2 << 24));
         LONG_LE.set(slab, base + BM_OFF, bm[0]);
         LONG_LE.set(slab, base + BM_OFF + 8, bm[1]);
         LONG_LE.set(slab, base + BM_OFF + 16, bm[2]);
@@ -1710,17 +1731,40 @@ public final class BurstBARTrieMap<V> {
         return slot >= 0 ? wh.vals[slot] : null;
     }
 
-    private static int findSlotInWhBytes(NodeWH wh, byte tag, byte[] target, int targetOff, int targetLen) {
+    private static int findSlotInWhBytes(NodeWH wh, int dualTag, byte[] target, int targetOff, int targetLen) {
         int count = wh.count;
         if (count == 0) return -1;
-        long pattern = (tag & 0xFFL) * SWAR_ONES;
+        byte t1 = (byte) dualTag;
+        byte t2 = (byte) (dualTag >>> 8);
         byte[] buf = wh.buf;
-        int offBase = NodeWH.tagsBytes(wh.cap);
+        int span = NodeWH.tagsSpan(wh.cap);
+        int offBase = span << 1;
         int aBase = offBase + (wh.cap << 2);
-        for (int base = 0; base < count; base += 8) {
-            long word = (long) LONG_LE.get(buf, base);
-            long diff = word ^ pattern;
-            long mask = (diff - SWAR_ONES) & ~diff & SWAR_HIGH;
+
+        int base = 0;
+        if (count > 16 && span >= 32) {
+            for (; base + 32 <= span && base < count; base += 32) {
+                ByteVector v1 = ByteVector.fromArray(BYTE_256, buf, base);
+                ByteVector v2 = ByteVector.fromArray(BYTE_256, buf, span + base);
+                long m = v1.eq(t1).and(v2.eq(t2)).toLong();
+                while (m != 0L) {
+                    int slot = base + Long.numberOfTrailingZeros(m);
+                    m &= m - 1L;
+                    if (slot >= count) break;
+                    int ol = (int) INT_LE.get(buf, offBase + (slot << 2));
+                    if ((ol & WH_LEN_MASK) == targetLen) {
+                        int pos = aBase + (ol >>> WH_LEN_BITS);
+                        if (Arrays.equals(buf, pos, pos + targetLen, target, targetOff, targetOff + targetLen)) return slot;
+                    }
+                }
+            }
+        }
+        long pat1 = (t1 & 0xFFL) * SWAR_ONES;
+        long pat2 = (t2 & 0xFFL) * SWAR_ONES;
+        for (; base < count; base += 8) {
+            long d1 = ((long) LONG_LE.get(buf, base)) ^ pat1;
+            long d2 = ((long) LONG_LE.get(buf, span + base)) ^ pat2;
+            long mask = ((d1 - SWAR_ONES) & ~d1) & ((d2 - SWAR_ONES) & ~d2) & SWAR_HIGH;
             while (mask != 0L) {
                 int slot = base + (Long.numberOfTrailingZeros(mask) >>> 3);
                 mask &= mask - 1L;
@@ -1738,55 +1782,71 @@ public final class BurstBARTrieMap<V> {
     private static Object getFromWhAscii(NodeWH wh, String s, int off, int len) {
         int count = wh.count;
         if (count == 0) return null;
-        byte tag = tagOfAscii(s, off, len);
-        long pattern = (tag & 0xFFL) * SWAR_ONES;
+        int dualTag = tagOfAscii(s, off, len);
+        long pat1 = (dualTag & 0xFFL) * SWAR_ONES;
+        long pat2 = ((dualTag >>> 8) & 0xFFL) * SWAR_ONES;
         byte[] buf = wh.buf;
-        int offBase = NodeWH.tagsBytes(wh.cap);
+        int span = NodeWH.tagsSpan(wh.cap);
+        int offBase = span << 1;
         int aBase = offBase + (wh.cap << 2);
         for (int base = 0; base < count; base += 8) {
-            long word = (long) LONG_LE.get(buf, base);
-            long diff = word ^ pattern;
-            long mask = (diff - SWAR_ONES) & ~diff & SWAR_HIGH;
+            long d1 = ((long) LONG_LE.get(buf, base)) ^ pat1;
+            long d2 = ((long) LONG_LE.get(buf, span + base)) ^ pat2;
+            long mask = ((d1 - SWAR_ONES) & ~d1) & ((d2 - SWAR_ONES) & ~d2) & SWAR_HIGH;
             while (mask != 0L) {
                 int slot = base + (Long.numberOfTrailingZeros(mask) >>> 3);
                 mask &= mask - 1L;
                 if (slot >= count) break;
                 int ol = (int) INT_LE.get(buf, offBase + (slot << 2));
-                if ((ol & WH_LEN_MASK) == len) {
-                    int pos = aBase + (ol >>> WH_LEN_BITS);
-                    boolean match = true;
-                    for (int i = 0; i < len; i++) {
-                        if ((buf[pos + i] & 0xFF) != s.charAt(off + i)) { match = false; break; }
-                    }
-                    if (match) return wh.vals[slot];
+                if ((ol & WH_LEN_MASK) == len && equalsAscii(buf, aBase + (ol >>> WH_LEN_BITS), s, off, len)) {
+                    return wh.vals[slot];
                 }
             }
         }
         return null;
     }
 
-    private static byte tagOfBytes(byte[] src, int off, int len) {
-        int h = len * 0x9E3779B9;
-        if (len > 0) {
-            h ^= (src[off] & 0xFF) * 0x85EBCA6B;
-            h ^= (src[off + (len >>> 1)] & 0xFF) * 0xC2B2AE35;
-            h ^= (src[off + len - 1] & 0xFF) * 0x27D4EB2F;
+    private static boolean equalsAscii(byte[] buf, int pos, String s, int off, int len) {
+        for (int i = 0; i < len; i++) {
+            if ((buf[pos + i] & 0xFF) != s.charAt(off + i)) return false;
         }
-        h ^= (h >>> 16);
-        int t = (h ^ (h >>> 8)) & 0xFF;
-        return (byte) (t == 0 ? 1 : t);
+        return true;
     }
 
-    private static byte tagOfAscii(String s, int off, int len) {
-        int h = len * 0x9E3779B9;
+    private static int tagOfBytes(byte[] src, int off, int len) {
+        long h = (long) len * 0x9E37_79B9_7F4A_7C15L;
         if (len > 0) {
-            h ^= s.charAt(off) * 0x85EBCA6B;
-            h ^= s.charAt(off + (len >>> 1)) * 0xC2B2AE35;
-            h ^= s.charAt(off + len - 1) * 0x27D4EB2F;
+            long b0 = src[off] & 0xFFL;
+            long b1 = src[off + (len >>> 2)] & 0xFFL;
+            long b2 = src[off + (len >>> 1)] & 0xFFL;
+            long b3 = src[off + len - 1] & 0xFFL;
+            long packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            h ^= packed * 0xBF58_476D_1CE4_E5B9L;
         }
-        h ^= (h >>> 16);
-        int t = (h ^ (h >>> 8)) & 0xFF;
-        return (byte) (t == 0 ? 1 : t);
+        h = (h ^ (h >>> 33)) * 0xFF51_AFD7_ED55_8CCDL;
+        h ^= (h >>> 33);
+        int t1 = (int) (h & 0xFFL);
+        if (t1 == 0) t1 = 1;
+        int t2 = (int) ((h >>> 8) & 0xFFL);
+        return (t2 << 8) | t1;
+    }
+
+    private static int tagOfAscii(String s, int off, int len) {
+        long h = (long) len * 0x9E37_79B9_7F4A_7C15L;
+        if (len > 0) {
+            long b0 = s.charAt(off) & 0xFFL;
+            long b1 = s.charAt(off + (len >>> 2)) & 0xFFL;
+            long b2 = s.charAt(off + (len >>> 1)) & 0xFFL;
+            long b3 = s.charAt(off + len - 1) & 0xFFL;
+            long packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            h ^= packed * 0xBF58_476D_1CE4_E5B9L;
+        }
+        h = (h ^ (h >>> 33)) * 0xFF51_AFD7_ED55_8CCDL;
+        h ^= (h >>> 33);
+        int t1 = (int) (h & 0xFFL);
+        if (t1 == 0) t1 = 1;
+        int t2 = (int) ((h >>> 8) & 0xFFL);
+        return (t2 << 8) | t1;
     }
 
     private static int makeRef(int kind, int id) {
